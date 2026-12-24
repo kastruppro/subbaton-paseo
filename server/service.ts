@@ -902,7 +902,8 @@ export class SubBatonService {
         if (response.error.code === "processesNotAllowed")
           return { kind: "notAllowed", code: "processesNotAllowed", message: response.error.message };
         return {
-          kind: stopped ? "stoppedFailed" : "refused",
+          // busy: the CLI could not get its lock (the poller holds it) and changed nothing, so the handoff waits.
+          kind: stopped ? "stoppedFailed" : response.error.code === "busy" ? "busy" : "refused",
           code: response.error.code,
           message: response.error.message,
         };
@@ -945,7 +946,7 @@ export class SubBatonService {
       if (response.error) {
         if (response.error.outcome === "uncertain") return { kind: "uncertain", code: "uncertain", message: "The automatic switch result is uncertain." };
         const stopped = "stopped" in response && response.stopped === true;
-        return { kind: stopped ? "stoppedFailed" : "refused", code: response.error.code, message: response.error.message };
+        return { kind: stopped ? "stoppedFailed" : response.error.code === "busy" ? "busy" : "refused", code: response.error.code, message: response.error.message };
       }
       const result = response.result as {
         outcome?: unknown;

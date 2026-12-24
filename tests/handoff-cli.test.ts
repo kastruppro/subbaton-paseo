@@ -304,3 +304,14 @@ for (const [name, rows] of [
     assert.match(h.message, rows.length ? new RegExp(`agy status is ${name}`) : /no agy status/);
   });
 }
+
+// R6: the CLI can answer busy too (the poller holds the login lock); that is no reason to give up.
+test("a CLI busy answer with nothing stopped keeps the handoff waiting", async () => {
+  const { cli, service } = await withStatus("agy");
+  cli.on(["agy", "switch"], refused("busy"));
+  cli.on(["agy", "auto", "run-once"], refused("busy"));
+  assert.equal((await service.handoffSwitch("agy", target, { onlyPids: [11] })).kind, "busy");
+  assert.equal((await service.agyAutoRunOnce([11])).kind, "busy");
+  cli.on(["agy", "switch"], { code: 1, stdout: JSON.stringify({ schemaVersion: 1, ok: false, error: { code: "busy", stoppedProcesses: [{ pid: 11 }] } }) });
+  assert.equal((await service.handoffSwitch("agy", target, { onlyPids: [11] })).kind, "stoppedFailed");
+});

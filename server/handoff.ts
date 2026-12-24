@@ -74,8 +74,8 @@ export interface HandoffCli {
   agyAutoPlan(): Promise<{ ok: true; blockedOnlyByProcesses: boolean; target: string | null; renewalOnly?: boolean } | { ok: false }>;
   /** agy auto run-once --stop-agy --only-pids. */
   agyAutoRunOnce(onlyPids: number[]): Promise<SwitchOutcome>;
-  /** codex processes daemonRestartPending; null when unknown. */
-  codexDaemonPending(): Promise<boolean | null>;
+  /** codex processes daemonRestartPending; busy: ask again later; null when unknown. */
+  codexDaemonPending(): Promise<boolean | "busy" | null>;
   /** codex daemon restart: restarted, failed, pending, unknown or busy. */
   codexDaemonRestart(): Promise<string>;
 }
@@ -753,11 +753,12 @@ export class HandoffCoordinator {
         if (pending === true) {
           this.lastDaemonAttempt = this.now();
           daemonOutcome = await this.cli.codexDaemonRestart();
-          if (daemonOutcome === "busy") {
-            this.update(h, { code: "busy", message: "Another SubBaton action is running; retrying the daemon restart." });
-            return;
-          }
-        } else daemonOutcome = pending === false ? "notPending" : "unknown";
+        } else daemonOutcome = pending === "busy" ? "busy" : pending === false ? "notPending" : "unknown";
+        // Nothing is reloaded yet: this handoff, with its switch key, tries again until its idle wait ends.
+        if (daemonOutcome === "busy") {
+          this.update(h, { code: "busy", message: "Another SubBaton action is running; retrying the daemon restart." });
+          return;
+        }
       }
       const daemonNote =
         daemonOutcome === "restarted" ? " The shared Codex daemon was restarted." :

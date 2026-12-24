@@ -227,6 +227,7 @@ test("no answer from the signature check runs no CLI and is retried like any oth
   assert.equal((await service.agyAutoRunOnce([11])).kind, "busy");
   assert.equal((await service.codexAutoRunOnceObserved(target)).reason, "busy");
   assert.equal(await service.codexDaemonRestart(), "busy");
+  assert.equal(await service.codexDaemonPending(), "busy");
   assert.equal(await service.activeAccount("codex"), null);
   assert.deepEqual(argvs, []);
   f.badSignature();

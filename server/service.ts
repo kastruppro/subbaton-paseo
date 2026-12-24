@@ -1010,9 +1010,9 @@ export class SubBatonService {
     }
   }
   /** codex processes: is a daemon restart still pending after an automatic switch? null = unknown. */
-  async codexDaemonPending(): Promise<boolean | null> {
+  async codexDaemonPending(): Promise<boolean | "busy" | null> {
     const response = await this.call(["codex", "processes"], 15000, false, { kind: "read" });
-    if (response.error) return null;
+    if (response.error) return response.error.code === "busy" ? "busy" : null;
     const pending = (response.result as { daemonRestartPending?: unknown }).daemonRestartPending;
     return typeof pending === "boolean" ? pending : null;
   }

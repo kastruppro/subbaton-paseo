@@ -188,6 +188,8 @@ test("codex daemon pending and restart: fixed argv, fail closed", async () => {
   assert.deepEqual(cli.calls.at(-1)?.argv, ["codex", "processes", "--json"]);
   cli.on(["codex", "processes"], ok({ daemonRestartPending: null }));
   assert.equal(await service.codexDaemonPending(), null);
+  cli.on(["codex", "processes"], refused("busy"));
+  assert.equal(await service.codexDaemonPending(), "busy");
   cli.on(["codex", "daemon", "restart"], ok({ outcome: "restarted", daemonOutcome: "restarted" }));
   assert.equal(await service.codexDaemonRestart(), "restarted");
   assert.deepEqual(cli.calls.at(-1)?.argv, ["codex", "daemon", "restart", "--if-pending", "--json"]);

@@ -52,7 +52,7 @@ class FakeCli implements HandoffCli {
   planReads = 0;
   autoRuns: number[][] = [];
   autoOutcome: SwitchOutcome = { kind: "switched", code: "switched", message: "Automatic switch verified." };
-  daemonPending: boolean | null = false;
+  daemonPending: boolean | "busy" | null = false;
   daemonRestarts = 0;
   daemonOutcome = "restarted";
   pendingReads = 0;
@@ -1256,6 +1256,35 @@ test("codex daemon restart: a failed agent left at the idle deadline ends as fai
   await coordinator.tick(agents);
   assert.equal(coordinator.status().handoffs.codex?.phase, "failed");
   assert.equal((await coordinator.control("codex", "reopen")).result.outcome, "success");
+});
+test("codex daemon: a busy pending check keeps the switch's own handoff, so agents are reloaded once", async () => {
+  const { cli, agents, coordinator, advance } = setup({ restartCodexDaemon: true });
+  agents.agents = [agent("c1", "codex"), agent("c2", "codex")];
+  cli.daemonPending = "busy";
+  await coordinator.init();
+  cli.events_ = [{ at: 1001, provider: "codex", kind: "automaticSwitch", target }];
+  advance(61);
+  await coordinator.tick(agents);
+  assert.equal(coordinator.status().handoffs.codex?.phase, "waiting");
+  assert.deepEqual(agents.reloads, []);
+  cli.daemonPending = true;
+  await coordinator.tick(agents);
+  advance(61);
+  await coordinator.tick(agents);
+  assert.equal(cli.daemonRestarts, 1);
+  assert.deepEqual(agents.reloads, ["c1", "c2"]);
+});
+test("codex daemon: a pending check that stays busy ends at the handoff's idle wait", async () => {
+  const { cli, agents, coordinator, advance } = setup({ restartCodexDaemon: true });
+  agents.agents = [agent("c1", "codex")];
+  cli.daemonPending = "busy";
+  await coordinator.init();
+  cli.events_ = [{ at: 1001, provider: "codex", kind: "automaticSwitch", target }];
+  advance(61);
+  await coordinator.tick(agents);
+  advance(1801);
+  await coordinator.tick(agents);
+  assert.equal(coordinator.status().handoffs.codex?.phase, "expired");
 });
 test("log: a superseded reopening handoff is logged", async () => {
   const { cli, agents, coordinator, advance, logs } = setup();

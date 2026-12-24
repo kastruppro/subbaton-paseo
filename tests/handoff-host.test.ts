@@ -211,3 +211,22 @@ test("a second limited account after the switch is not continued", async () => {
   assert.deepEqual(calls.filter((c) => c.startsWith("send:")), [`send:c1:${sendText}`]);
   assert.ok(!calls.some((c) => c.startsWith("send:c2")));
 });
+
+test("cleanup ends the limit recheck: nothing is launched after the plugin unloads", async () => {
+  const { cli, service } = scripted();
+  cli.on(["status"], ok({ ...status, providers: [{ ...status.providers[0], provider: "codex" }] }));
+  const host = registerHandoff(
+    {
+      registerSettings: (() => ({ read: async () => ({ status: "unavailable" }), subscribe: () => () => {} })) as never,
+      handle: (() => {}) as never,
+      addHook: (() => () => {}) as never,
+    },
+    service,
+    { load: async () => null, save: async () => {} },
+    60_000,
+  );
+  host.cleanup();
+  await host.recovery.turnAfter({ id: "c1", provider: "codex" }, "t1", { kind: "failed", error: { message: "You've hit your usage limit." } });
+  await host.recovery.recheckIdle();
+  assert.deepEqual(cli.calls, []);
+});

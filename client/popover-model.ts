@@ -7,7 +7,7 @@ import type {
 import type { StrategyPreview } from "../shared/contracts.js";
 import type { Handoff } from "../shared/handoff.js";
 import { activePhases } from "../shared/handoff.js";
-import { accountTone, lastRead, liveWindows, providerLabel, severity, shortWarning, windowPresentation } from "./display.js";
+import { accountTone, clockTime, lastRead, liveWindows, providerLabel, severity, shortWarning, windowPresentation } from "./display.js";
 import { attentionLine, paidCarriesOn, paidUsageLines, type PaidLine } from "./paid-model.js";
 
 const groupName = (id: string) =>
@@ -152,6 +152,13 @@ export function handoffRow(h: Handoff | null | undefined): RowLine | null {
   const alias = h.targetAlias ?? "saved account";
   // A renewal-only handoff (no known target yet) renews candidates; one with a target is a plain switch.
   const renewing = h.provider === "agy" && h.trigger === "automaticSwitch" && h.target === null;
+  // No target and no daemon restart: the switch has happened, only the reload is left.
+  if (h.phase === "waiting" && h.provider === "codex" && h.target === null && !h.restartDaemon)
+    return {
+      kind: "warning", tone: "warning",
+      text: `Switched · ${h.waitingFor === 0 ? "Codex agents are" : h.waitingFor === 1 ? "1 Codex agent is" : `${h.waitingFor} Codex agents are`} waiting to be reloaded`,
+      action: "cancel",
+    };
   if (h.phase === "waiting")
     return {
       kind: "warning", tone: "warning",
@@ -175,7 +182,8 @@ export function handoffRow(h: Handoff | null | undefined): RowLine | null {
   if (h.phase === "failed" || h.phase === "expired")
     return {
       kind: "danger", tone: "danger",
-      text: `Switch to ${alias} ${h.phase === "expired" ? "expired" : "failed"}`,
+      // The reopen codes are set after the switch itself was done with.
+      text: h.phase === "failed" && h.code?.startsWith("reopen") ? "Some agents were not reopened" : `Switch to ${alias} ${h.phase === "expired" ? "expired" : "failed"}`,
       action: "details",
     };
   return null;
@@ -209,7 +217,7 @@ export function autoLines(
   if (auto?.paused)
     lines.push({
       kind: "warning", tone: "warning",
-      text: `Automatic switching paused${auto.pauseReason ? ` (${auto.pauseReason})` : ""}`,
+      text: `Automatic switching paused${auto.pauseReason ? ` (${auto.pauseReason})` : ""}${auto.resumesAt ? `, resumes by itself at ${clockTime(new Date(auto.resumesAt * 1000))}` : ""}`,
     });
   if (provider === "codex" && status?.daemonRestartPending === true)
     lines.push({ kind: "warning", tone: "warning", text: "Restart pending, waits for idle" });

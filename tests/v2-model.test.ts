@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { statusSchema, displaySchema, type Window, type Account } from "../shared/contracts.js";
 import { status } from "./fixtures.js";
+import { clockTime } from "../client/display.js";
 import { paidCarriesOn } from "../client/paid-model.js";
 import {
   footerGrid,
@@ -194,14 +195,15 @@ const handoff = (patch: any = {}) => ({
   affected: ["x", "y"], reopened: [], failedReopen: [], daemonOutcome: null, ...patch,
 });
 test("handoff rows: pending with Cancel, uncertain with Details", () => {
-  const w = handoffRow(handoff())!;
+  const solo = { target: "22222222-2222-4222-8222-222222222222" };
+  const w = handoffRow(handoff(solo))!;
   assert.equal(w.text, "Switching to Solo when idle · 2 agents working");
   assert.equal(w.action, "cancel"); assert.equal(w.tone, "warning");
   // an automatic agy handoff that is renewing candidates shows what it is doing, not a switch to an unknown account
   assert.equal(handoffRow(handoff({ provider: "agy", trigger: "automaticSwitch", phase: "switching", target: null, targetAlias: null }))!.text, "Renewing agy accounts and switching…");
   assert.equal(handoffRow(handoff({ provider: "agy", trigger: "automaticSwitch", phase: "waiting", target: null, targetAlias: null, waitingFor: 2 }))!.text, "Renewing agy accounts when idle · 2 agents working");
   assert.equal(handoffRow(handoff({ provider: "agy", trigger: "automaticSwitch", phase: "switching", target: "22222222-2222-4222-8222-222222222222", targetAlias: "Solo" }))!.text, "Switching (Solo)", "a known target keeps the switch wording");
-  assert.equal(handoffRow(handoff({ waitingFor: 1 }))!.text, "Switching to Solo when idle · 1 agent working");
+  assert.equal(handoffRow(handoff({ ...solo, waitingFor: 1 }))!.text, "Switching to Solo when idle · 1 agent working");
   const u = handoffRow(handoff({ provider: "agy", targetAlias: "Backup", phase: "uncertain" }))!;
   assert.equal(u.text, "Switch to Backup uncertain – check the agy login");
   assert.equal(u.action, "details"); assert.equal(u.tone, "danger");
@@ -448,4 +450,28 @@ test("footer: an observed usage limit makes the cell danger and the spoken text 
   const full = footerCell({ provider: "codex", windowId: "seven_day", window: win("seven_day", { usedPercent: 100, resetsAt: 4_000_000_000 }), account: acct({ windows: exhausted, limitObservedAt: 990, paidUsage: credits() }) }, opts);
   assert.match(footerSpeech("codex", full), /exhausted, usage limit hit/);
   assert.doesNotMatch(footerSpeech("codex", full), /running on credits/);
+});
+
+test("a flapping pause with a resume time from the CLI says when it resumes", () => {
+  const at = 1_800_000_000;
+  const parsed = statusSchema.parse({ ...status, providers: [{ ...status.providers[0], auto: { enabled: true, paused: true, pauseReason: "flapping", resumesAt: at } }] });
+  assert.equal(autoLines("claude", parsed.providers[0])[0]!.text, `Automatic switching paused (flapping), resumes by itself at ${clockTime(new Date(at * 1000))}`);
+});
+
+test("a waiting reload-only Codex handoff says agents wait to be reloaded, not that a switch waits", () => {
+  const reload = { targetAlias: null, target: null, trigger: "automaticSwitch" };
+  assert.equal(handoffRow(handoff({ ...reload, waitingFor: 0 }))!.text, "Switched · Codex agents are waiting to be reloaded");
+  assert.equal(handoffRow(handoff({ ...reload, waitingFor: 1 }))!.text, "Switched · 1 Codex agent is waiting to be reloaded");
+  assert.equal(handoffRow(handoff({ ...reload, waitingFor: 3 }))!.text, "Switched · 3 Codex agents are waiting to be reloaded");
+  assert.equal(handoffRow(handoff(reload))!.action, "cancel");
+});
+
+test("a handoff whose reopening did not finish does not call the switch failed", () => {
+  const target = "22222222-2222-4222-8222-222222222222";
+  for (const code of ["reopenFailed", "reopenTimeout", "reopenCancelled"]) {
+    const row = handoffRow(handoff({ phase: "failed", code, target }))!;
+    assert.equal(row.text, "Some agents were not reopened", code);
+    assert.equal(row.action, "details");
+  }
+  assert.equal(handoffRow(handoff({ phase: "failed", code: "stopFailed", target }))!.text, "Switch to Solo failed");
 });

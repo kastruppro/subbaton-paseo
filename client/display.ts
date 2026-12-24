@@ -158,7 +158,7 @@ export function paceFraction(
     return null;
   return Math.max(0, Math.min(1, (now - (reset - length)) / length));
 }
-function clockTime(date: Date) {
+export function clockTime(date: Date) {
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 export function relativeReset(
@@ -252,6 +252,7 @@ export function accountTone(
   now = Date.now() / 1000,
 ) {
   if (!account) return "unknown";
+  const live = liveWindows(account, now);
   const tones = [
     account.health === "ok" && account.enabled
       ? "normal"
@@ -260,7 +261,7 @@ export function accountTone(
         : account.health === "attention"
           ? "warning"
           : "unknown",
-    ...liveWindows(account, now).map((w) =>
+    ...live.map((w) =>
       severity(w.usedPercent, false, warning, danger),
     ),
   ];
@@ -268,7 +269,7 @@ export function accountTone(
     ? "danger"
     : tones.includes("warning")
       ? "warning"
-      : tones.includes("unknown") || account.windows.length === 0
+      : tones.includes("unknown") || live.length === 0
         ? "unknown"
         : "normal";
 }

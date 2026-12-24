@@ -592,13 +592,13 @@ test("busy retries end after 12 minutes", async () => {
   assert.ok(has(r, /recheck gave up reason=busy/), r.logs.join("\n"));
 });
 const NEXT = "22222222-2222-4222-8222-222222222222";
-/** The login changes to NEXT during call 2 and an agent on it hits the limit during `limitCall`. */
-const switching = (limitCall: number, answer: (call: number) => Reply, activations: Record<string, number>) => {
+/** The login changes to NEXT during call `switchCall` and an agent on it hits the limit during `limitCall`. */
+const switchingAt = (switchCall: number, limitCall: number, answer: (call: number) => Reply, activations: Record<string, number>) => {
   let active = ACTIVE;
   return timed(
     answer,
     async (n, r) => {
-      if (n === 2) {
+      if (n === switchCall) {
         active = NEXT;
         activations[NEXT] = r.clock.t;
       }
@@ -611,6 +611,7 @@ const switching = (limitCall: number, answer: (call: number) => Reply, activatio
     activations,
   );
 };
+const switching = (limitCall: number, answer: (call: number) => Reply, activations: Record<string, number>) => switchingAt(2, limitCall, answer, activations);
 test("a limit on the new account during the retries is reported for that account", async () => {
   const r = switching(3, (n) => (n <= 3 ? busyReply : switched), { [ACTIVE]: 500 });
   await limited(r);
@@ -659,4 +660,131 @@ test("stop ends the retries at once and starts no new recheck", async () => {
   await limited(r, "b");
   await r.recovery.recheckIdle();
   assert.equal(rc.calls.length, 1);
+});
+
+/**
+ * One recheck series in which every account read, activation read, CLI call and nudge is an event.
+ * With `stopAt`, the plugin unloads while that event is pending (0: already during the collection wait).
+ */
+async function series(scenario: "fallback" | "accountChange" | "expired" | "lateReport", stopAt = Infinity) {
+  const events: string[] = [];
+  let recovery: LimitedAgentRecovery;
+  let active = ACTIVE;
+  let calls = 0;
+  const clock = { t: 1000 };
+  const activations: Record<string, number> = { [ACTIVE]: 500 };
+  const event = (name: string) => {
+    events.push(name);
+    if (events.length === stopAt) recovery.stop();
+  };
+  const limit = async (id: string, openedAt: number) => {
+    const now = clock.t;
+    clock.t = openedAt;
+    recovery.sessionOpened(id, "create");
+    clock.t = now;
+    await recovery.turnBefore(agent(id), "t1");
+    await recovery.turnAfter(agent(id), "t1", failed);
+  };
+  const recheck: LimitRecheck = {
+    runOnceObserved: async (id) => {
+      event(`run-once:${id ?? "plain"}`);
+      calls++;
+      if (scenario === "fallback") return id ? { outcome: "invalidInput" } : switched;
+      if (calls > 1) return switched;
+      clock.t += scenario === "expired" ? 720 : 30;
+      if (scenario === "accountChange" || scenario === "expired") {
+        active = NEXT;
+        activations[NEXT] = clock.t;
+        await limit("new", clock.t);
+        return busyReply;
+      }
+      await limit("current", 600);
+      return { outcome: "stay" };
+    },
+    onSwitched: () => event("switched"),
+  };
+  const accountUsage = async (id: string) => {
+    event("activation");
+    return { id, activatedAt: activations[id], windows: [] } as never;
+  };
+  recovery = new LimitedAgentRecovery(memoryStore(), async () => true, async () => (event("account"), active), () => clock.t, 30_000, () => {}, accountUsage, undefined, recheck, undefined, 1, 1);
+  await limit("a", scenario === "lateReport" ? 400 : 600);
+  if (stopAt === 0) recovery.stop();
+  await recovery.recheckIdle();
+  return events;
+}
+test("after stop nothing more starts, whatever await the series is in", async () => {
+  for (const scenario of ["fallback", "accountChange", "expired", "lateReport"] as const) {
+    const full = await series(scenario);
+    assert.equal(full.at(-1), "switched", scenario);
+    for (let stopAt = 0; stopAt < full.length; stopAt++)
+      assert.deepEqual(await series(scenario, stopAt), full.slice(0, stopAt), `${scenario}, stopped during event ${stopAt}: ${full[stopAt - 1] ?? "collection wait"}`);
+  }
+});
+
+test("when the old account's series gives up, a limit already reported for the new account gets its own", async () => {
+  // Call 25 is the last one for ACTIVE; the login changes and the new account is limited while it runs.
+  const r = switchingAt(25, 25, (n) => (n <= 25 ? busyReply : switched), { [ACTIVE]: 500 });
+  await limited(r);
+  await r.recovery.recheckIdle();
+  assert.deepEqual(r.calls.slice(24), [`run-once:${ACTIVE}`, `run-once:${NEXT}`], r.logs.join("\n"));
+  assert.ok(has(r, /recheck gave up reason=busy/));
+});
+test("no retry is launched after the 12 minutes", async () => {
+  const launched: number[] = [];
+  const clock = { t: 1000 };
+  const recheck: LimitRecheck = {
+    // Each busy reply takes long enough that the last one lands just before the deadline.
+    runOnceObserved: async () => {
+      launched.push(clock.t - 1000);
+      clock.t += 719;
+      return busyReply;
+    },
+  };
+  const recovery = new LimitedAgentRecovery(memoryStore(), async () => true, async () => ACTIVE, () => clock.t, 30_000, () => {}, undefined, undefined, recheck, undefined, 1, 2000);
+  await recovery.turnBefore(agent("a"), "t1");
+  await recovery.turnAfter(agent("a"), "t1", failed);
+  await recovery.recheckIdle();
+  assert.deepEqual(launched, [0]);
+});
+
+/** The status read answers from `reads` (the last one repeats); null is unreadable. Each read is 30 s of fake time. */
+function flaky(reads: (string | null)[], replies: Reply[], activatedAt = 500) {
+  const rc = answering(replies);
+  const logs: string[] = [];
+  const clock = { t: 1000 };
+  let n = 0;
+  const read = async () => {
+    if (n > 0) clock.t += 30;
+    if (n > 100) throw new Error("the series never ends");
+    return reads[Math.min(n++, reads.length - 1)]!;
+  };
+  const accountUsage = async (id: string) => ({ id, activatedAt, windows: [] }) as never;
+  const recovery = new LimitedAgentRecovery(memoryStore(), async () => true, read, () => clock.t, 30_000, (l) => void logs.push(l), accountUsage, undefined, rc.recheck, undefined, 1, 1);
+  return { recovery, clock, logs, calls: rc.calls };
+}
+test("an unreadable status during the retries is waited out, not taken for an account change", async () => {
+  const r = flaky([ACTIVE, null, ACTIVE], [busyReply, { outcome: "stay" }]);
+  await limited(r);
+  await r.recovery.recheckIdle();
+  assert.deepEqual(r.calls, [`run-once:${ACTIVE}`, `run-once:${ACTIVE}`], r.logs.join("\n"));
+});
+test("an unreadable status at the start of the series keeps the report", async () => {
+  const r = flaky([null, null, ACTIVE], [{ outcome: "stay" }]);
+  await limited(r);
+  await r.recovery.recheckIdle();
+  assert.deepEqual(r.calls, [`run-once:${ACTIVE}`], r.logs.join("\n"));
+});
+test("a status that stays unreadable ends after 12 minutes without a CLI call", async () => {
+  const r = flaky([null], [{ outcome: "stay" }]);
+  await limited(r);
+  await r.recovery.recheckIdle();
+  assert.deepEqual(r.calls, []);
+  assert.ok(has(r, /recheck gave up reason=status unreadable/), r.logs.join("\n"));
+});
+test("a limit from before the activation of the first readable account is not reported for it", async () => {
+  const r = flaky([null, ACTIVE], [{ outcome: "stay" }], 1001);
+  await limited(r);
+  await r.recovery.recheckIdle();
+  assert.deepEqual(r.calls, ["run-once:plain"], r.logs.join("\n"));
 });

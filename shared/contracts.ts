@@ -92,6 +92,7 @@ const autoSchema = z
     paused: z.boolean(),
     pauseReason: text.nullable().optional(),
     pauseId: text.nullable().optional(),
+    resumesAt: z.number().finite().nullable().optional().catch(undefined),
     message: text.nullable().optional(),
     lastAutomaticSwitchAt: z.number().finite().nullable().optional(),
   })

@@ -128,8 +128,11 @@ test("tab dot is the worst active tone, including health", () => {
 test("row dot ignores a window whose reset has passed, like the badge", () => {
   const now = 10_000;
   const account = { health: "ok", enabled: true, active: true, windows: [window("five_hour", { usedPercent: 100, resetsAt: now - 60 })] } as Account;
-  assert.equal(accountTone(account, 75, 90, now), "normal");
-  assert.equal(rowGlyph(account, 75, 90, now), "ok");
+  // Its only reading is outdated, so nothing is known about the quota: muted, not green.
+  assert.equal(accountTone(account, 75, 90, now), "unknown");
+  assert.equal(rowGlyph(account, 75, 90, now), "mute");
+  // A second, current reading still rates the row.
+  assert.equal(rowGlyph({ ...account, windows: [...account.windows, window("seven_day", { usedPercent: 10, resetsAt: now + 60 })] }, 75, 90, now), "ok");
   // Still ahead, or an inferred reset (presumed fresh): the reading counts.
   assert.equal(accountTone({ ...account, windows: [window("five_hour", { usedPercent: 100, resetsAt: now + 60 })] }, 75, 90, now), "danger");
   assert.equal(accountTone({ ...account, windows: [window("five_hour", { usedPercent: 100, resetsAt: now - 60, inferred: true })] }, 75, 90, now), "danger");

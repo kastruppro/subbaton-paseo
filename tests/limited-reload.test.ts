@@ -86,7 +86,9 @@ async function harness(opts: { agents: Record<string, string>; reloadAuto?: bool
 }
 
 test("manual switch with idle, idle and error agents (one limited): exactly 3 reloads and 1 continuation", async () => {
-  const h = await harness({ agents: { a: "idle", b: "idle", c: "idle" } });
+  // The interval as in the plugin (5 s there): a recovery run that meets the handoff's own reload in flight
+  // defers, and the next interval run sends the message.
+  const h = await harness({ agents: { a: "idle", b: "idle", c: "idle" }, intervalMs: 10 });
   await h.limited("c");
   await sleep(5);
   await h.manualSwitch(A);

@@ -186,8 +186,8 @@ const busyStatus = (a: AgentSnapshot) => a.activeTurn || a.status === "running" 
 const terminal = (h: Handoff | null) => !h || !(activePhases as readonly string[]).includes(h.phase);
 /** After a verified switch (or an owner's Reopen) a reload that failed is retried; the login is known. */
 const reloadRetryable = (h: Handoff) => h.phase === "failed" && (h.code === "reopenFailed" || h.code === "reopenTimeout");
-const AGY_REOPEN_RETRY_SECONDS = 5 * 60;
-const AGY_REOPEN_GIVE_UP_SECONDS = 60 * 60;
+const REOPEN_RETRY_SECONDS = 5 * 60;
+const REOPEN_GIVE_UP_SECONDS = 60 * 60;
 const ok = (code: string, message: string): ActionResult => ({ outcome: "success", code, message });
 const refuse = (code: string, message: string): ActionResult => ({ outcome: "error", code, message });
 
@@ -451,7 +451,7 @@ export class HandoffCoordinator {
       if (agents) this.agentApiSeen = true;
       await this.pollEvents();
       if (agents) for (const provider of handoffProviders) await this.dropGone(provider, agents);
-      if (agents) this.retryReopen(this.state.handoffs.agy);
+      if (agents) for (const provider of handoffProviders) await this.retryReopen(this.state.handoffs[provider]);
       if (agents) await this.pollAgyAuto();
       for (const provider of handoffProviders) {
         const h = this.state.handoffs[provider];
@@ -492,15 +492,20 @@ export class HandoffCoordinator {
    */
   private agyStillClosed(h: Handoff | null) {
     if (!h || h.provider !== "agy" || (h.phase !== "failed" && h.phase !== "uncertain")) return false;
-    if (reloadRetryable(h) && this.now() - (h.failedSince ?? h.updatedAt) >= AGY_REOPEN_GIVE_UP_SECONDS) return false;
+    if (reloadRetryable(h) && this.retriesOver(h)) return false;
     return h.affected.some((id) => !h.reopened.includes(id));
   }
-  private retryReopen(h: Handoff | null) {
-    if (!h || !reloadRetryable(h) || !this.agyStillClosed(h)) return;
+  private retriesOver(h: Handoff) {
+    return this.now() - (h.failedSince ?? h.updatedAt) >= REOPEN_GIVE_UP_SECONDS;
+  }
+  private async retryReopen(h: Handoff | null) {
+    if (!h || !reloadRetryable(h) || this.retriesOver(h) || h.affected.every((id) => h.reopened.includes(id))) return;
     h.failedSince ??= h.updatedAt;
-    if (this.now() - h.updatedAt < AGY_REOPEN_RETRY_SECONDS) return;
+    if (this.now() - h.updatedAt < REOPEN_RETRY_SECONDS) return;
+    // A fresh wait for busy agents, as for Reopen agents. Unreadable settings must not end the whole tick: keep the old one.
+    const deadline = await this.settings().then((s) => this.now() + s.idleWaitMinutes * 60, () => h.deadline);
     this.lastGoneLook.delete(h.id);
-    this.update(h, { phase: "reopening", failedReopen: [], code: "reopenRetry", message: "Trying again to reopen the agents that were not reopened." });
+    this.update(h, { phase: "reopening", failedReopen: [], deadline, code: "reopenRetry", message: "Trying again to reopen the agents that were not reopened." });
   }
   /** Unknown (also a deleted agent, or a failed read) is not archived. */
   private async archived(agents: AgentPort, id: string): Promise<boolean> {

@@ -387,6 +387,20 @@ const persisted = (phase: string, extra: Record<string, unknown> = {}) => ({
   },
 });
 
+test("a retry that is due with unreadable settings does not stop the other handoff", async () => {
+  const saved = persisted("reopening");
+  const failed = { ...saved.handoffs.agy, id: "c", provider: "codex", phase: "failed", code: "reopenFailed", affected: ["c1"], updatedAt: 750 };
+  const { agents, coordinator, advance, faults } = setup({}, { ...saved, handoffs: { ...saved.handoffs, codex: failed } });
+  agents.agents = [agent("a1", "antigravity"), agent("a2", "antigravity"), agent("c1", "codex")];
+  await coordinator.tick(null); // polls the events, so the next minute reads no settings there
+  advance(51);
+  faults.settings = true;
+  await coordinator.tick(agents);
+  assert.equal(coordinator.status().handoffs.codex?.phase, "done");
+  assert.equal(coordinator.status().handoffs.agy?.phase, "done");
+  assert.deepEqual(agents.reloads, ["c1", "a1", "a2"]);
+});
+
 test("crash during the CLI switch resumes as uncertain and keeps agents closed", async () => {
   const { cli, agents, coordinator, store } = setup({}, persisted("switching"));
   agents.agents = [agent("a1", "antigravity"), agent("a2", "antigravity")];
@@ -1128,6 +1142,68 @@ test("an agent the recovery is still reloading is waited for, not counted as reo
   assert.equal(coordinator.status().handoffs.codex?.phase, "done");
   assert.deepEqual(coordinator.status().handoffs.codex?.reopened, ["c2", "c1"]);
   assert.deepEqual(agents.reloads, ["c2"], "never a second reload after one that worked");
+});
+// The same retry as agy: every 5 minutes, for one hour after the first failure.
+const codexFailed = async (settings: Partial<HandoffSettings> = {}) => {
+  const ctx = setup(settings);
+  ctx.agents.agents = [agent("c1", "codex"), agent("c2", "codex")];
+  ctx.agents.failReload.add("c1");
+  await ctx.coordinator.request("codex", target);
+  const run = async (seconds: number) => {
+    ctx.advance(seconds);
+    await ctx.coordinator.tick(ctx.agents);
+    return ctx.coordinator.status().handoffs.codex!;
+  };
+  assert.equal((await run(0)).code, "reopenFailed");
+  const tries = () => ctx.logs.filter((l) => /reload started agent=c1/.test(l)).length;
+  return { ...ctx, run, tries };
+};
+test("codex: a failed reload is tried again after 5 minutes; a reloaded agent is not reloaded again", async () => {
+  const { agents, run } = await codexFailed();
+  assert.equal((await run(299)).phase, "failed", "not before 5 minutes");
+  agents.failReload.clear();
+  assert.equal((await run(1)).phase, "done");
+  assert.deepEqual(agents.reloads, ["c2", "c1"]);
+});
+test("codex: a retry never interrupts a running agent, and Cancel ends it", async () => {
+  const { agents, coordinator, run } = await codexFailed();
+  agents.agents[0] = agent("c1", "codex", "running", true);
+  assert.equal((await run(300)).phase, "reopening");
+  assert.deepEqual(agents.reloads, ["c2"]);
+  await coordinator.control("codex", "cancel");
+  agents.agents[0] = agent("c1", "codex");
+  assert.equal((await run(300)).phase, "cancelled");
+  assert.deepEqual(agents.reloads, ["c2"]);
+});
+test("codex: after an hour of failed reloads it stays failed, and Reopen is still offered", async () => {
+  const { agents, coordinator, run, tries } = await codexFailed();
+  for (let i = 0; i < 20; i++) await run(300);
+  assert.equal(tries(), 12);
+  assert.equal(coordinator.status().handoffs.codex?.code, "reopenFailed");
+  agents.failReload.clear();
+  assert.equal((await coordinator.control("codex", "reopen")).result.outcome, "success");
+  assert.equal((await run(0)).phase, "done");
+});
+test("codex: Dismiss ends the retries", async () => {
+  const { coordinator, agents, advance, tries } = await codexFailed();
+  await coordinator.control("codex", "dismiss");
+  advance(300);
+  await coordinator.tick(agents);
+  assert.equal(coordinator.status().handoffs.codex, null);
+  assert.equal(tries(), 1);
+});
+test("codex: a newer switch supersedes a handoff that still has a reload to retry", async () => {
+  const { cli, agents, run } = await codexFailed();
+  agents.failReload.clear();
+  cli.events_ = [{ at: 1300, provider: "codex", kind: "automaticSwitch", target }];
+  const h = await run(300);
+  assert.equal(h.trigger, "automaticSwitch");
+  assert.deepEqual(agents.reloads, ["c2", "c1", "c2"], "every agent once for the new switch, no retry on top");
+});
+test("codex daemon restart: a late retry waits for a busy agent instead of giving up on the old deadline", async () => {
+  const { agents, run } = await codexFailed({ restartCodexDaemon: true, idleWaitMinutes: 5 });
+  agents.agents[0] = agent("c1", "codex", "running", true);
+  assert.equal((await run(600)).phase, "reopening");
 });
 test("log: a superseded reopening handoff is logged", async () => {
   const { cli, agents, coordinator, advance, logs } = setup();

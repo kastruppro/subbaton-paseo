@@ -360,7 +360,6 @@ export class HandoffCoordinator {
       const account = this.cli.knownAccount(provider, target);
       if (!account)
         return { result: refuse("unknownAccount", "Reload status and choose a known saved account."), handoff: current };
-      if (current && !terminal(current)) this.supersede(current, true);
       const settings = await this.settings();
       const now = this.now();
       const handoff: Handoff = {
@@ -386,7 +385,14 @@ export class HandoffCoordinator {
         switchTarget: null,
       };
       this.state.handoffs[provider] = handoff;
-      await this.persist();
+      try {
+        await this.persist();
+      } catch (error) {
+        // The owner sees this request fail, so it must not run later, nor cost the reload it would have taken over.
+        this.state.handoffs[provider] = current;
+        throw error;
+      }
+      if (current && !terminal(current)) this.supersede(current, true);
       return { result: ok("queued", "The switch runs as soon as every affected Paseo agent is idle."), handoff };
     }, busy);
   }

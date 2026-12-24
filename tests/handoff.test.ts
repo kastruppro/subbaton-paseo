@@ -1657,3 +1657,34 @@ test("a settings read that fails before the CLI leaves the handoff waiting", asy
   assert.equal(ctx.coordinator.status().handoffs.agy?.phase, "waiting");
   assert.equal(ctx.cli.switches.length, 0);
 });
+
+// PR-8: a request the owner saw fail must never run, and must not discard what was there.
+test("a request that cannot be saved is not run later", async () => {
+  const { cli, agents, coordinator, store } = setup();
+  agents.agents = [agent("c1", "codex")];
+  await coordinator.tick(null);
+  const save = store.save.bind(store);
+  store.save = async () => Promise.reject(new Error("disk full"));
+  await assert.rejects(coordinator.request("codex", target));
+  store.save = save;
+  await coordinator.tick(agents);
+  assert.equal(coordinator.status().handoffs.codex, null);
+  assert.equal(cli.switches.length, 0);
+});
+test("a request that cannot be saved keeps the reload it would have superseded", async () => {
+  const { cli, agents, coordinator, store } = setup();
+  cli.events_ = [{ at: 2000, transaction: "T1", target, provider: "codex", kind: "automaticSwitch" }];
+  agents.agents = [agent("c1", "codex", "running", true)];
+  await coordinator.tick(agents);
+  const reload = coordinator.status().handoffs.codex!;
+  assert.equal(reload.phase, "reopening");
+  const save = store.save.bind(store);
+  store.save = async () => Promise.reject(new Error("disk full"));
+  await assert.rejects(coordinator.request("codex", target));
+  store.save = save;
+  agents.agents = [agent("c1", "codex")];
+  await coordinator.tick(agents);
+  assert.equal(coordinator.status().handoffs.codex?.id, reload.id);
+  assert.deepEqual(agents.reloads, ["c1"]);
+  assert.equal(cli.switches.length, 0);
+});

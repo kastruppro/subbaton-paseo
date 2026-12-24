@@ -179,8 +179,10 @@ const reloadOnly = (h: Handoff) => h.provider === "codex" && h.target === null &
 const waitingReload = (h: Handoff | null) => !!h && h.phase === "waiting" && reloadOnly(h);
 const busyStatus = (a: AgentSnapshot) => a.activeTurn || a.status === "running" || a.status === "initializing";
 const terminal = (h: Handoff | null) => !h || !(activePhases as readonly string[]).includes(h.phase);
-/** A failed or uncertain agy handoff that is the only record of agents left stopped: nothing may replace it. */
-const agyStillClosed = (h: Handoff | null) => !!h && h.provider === "agy" && (h.phase === "failed" || h.phase === "uncertain") && h.affected.some((id) => !h.reopened.includes(id));
+/** After a verified switch (or an owner's Reopen) a reload that failed is retried; the login is known. */
+const reloadRetryable = (h: Handoff) => h.phase === "failed" && (h.code === "reopenFailed" || h.code === "reopenTimeout");
+const AGY_REOPEN_RETRY_SECONDS = 5 * 60;
+const AGY_REOPEN_GIVE_UP_SECONDS = 60 * 60;
 const ok = (code: string, message: string): ActionResult => ({ outcome: "success", code, message });
 const refuse = (code: string, message: string): ActionResult => ({ outcome: "error", code, message });
 
@@ -352,7 +354,7 @@ export class HandoffCoordinator {
       // takes over (its own ledger key reloads every agent onto the new login).
       if (!terminal(current) && !supersedable(current))
         return { result: refuse("busy", "A handoff for this provider is already in progress."), handoff: current };
-      if (agyStillClosed(current))
+      if (this.agyStillClosed(current))
         return { result: refuse("agentsStillClosed", "Agents from the last agy handoff are still closed. Use Reopen agents or Dismiss first."), handoff: current };
       const account = this.cli.knownAccount(provider, target);
       if (!account)
@@ -414,7 +416,7 @@ export class HandoffCoordinator {
         if (!["uncertain", "failed"].includes(h.phase) || pending.length === 0)
           return { result: refuse("nothingToReopen", "No closed agents are waiting to be reopened."), handoff: h };
         // Explicit owner decision after inspecting the login on the Mac.
-        this.update(h, { phase: "reopening", failedReopen: [], deadline: this.now() + (await this.settings()).idleWaitMinutes * 60, code: "reopenRequested", message: "Reopening the closed agents as requested." });
+        this.update(h, { phase: "reopening", failedReopen: [], failedSince: undefined, deadline: this.now() + (await this.settings()).idleWaitMinutes * 60, code: "reopenRequested", message: "Reopening the closed agents as requested." });
       } else {
         if (!terminal(h)) return { result: refuse("active", "A running handoff cannot be dismissed; cancel it while it waits."), handoff: h };
         this.state.handoffs[provider] = null;
@@ -437,6 +439,7 @@ export class HandoffCoordinator {
       if (agents) this.agentApiSeen = true;
       await this.pollEvents();
       if (agents) for (const provider of handoffProviders) await this.dropGone(provider, agents);
+      if (agents) this.retryReopen(this.state.handoffs.agy);
       if (agents) await this.pollAgyAuto();
       for (const provider of handoffProviders) {
         const h = this.state.handoffs[provider];
@@ -471,6 +474,21 @@ export class HandoffCoordinator {
     };
   }
 
+  /**
+   * A failed or uncertain agy handoff that is the only record of agents left stopped: nothing may replace it.
+   * Failed reloads stop blocking after an hour, so one broken agent does not end automatic switching for the night.
+   */
+  private agyStillClosed(h: Handoff | null) {
+    if (!h || h.provider !== "agy" || (h.phase !== "failed" && h.phase !== "uncertain")) return false;
+    if (reloadRetryable(h) && this.now() - (h.failedSince ?? h.updatedAt) >= AGY_REOPEN_GIVE_UP_SECONDS) return false;
+    return h.affected.some((id) => !h.reopened.includes(id));
+  }
+  private retryReopen(h: Handoff | null) {
+    if (!h || !reloadRetryable(h) || !this.agyStillClosed(h)) return;
+    h.failedSince ??= h.updatedAt;
+    if (this.now() - h.updatedAt >= AGY_REOPEN_RETRY_SECONDS)
+      this.update(h, { phase: "reopening", failedReopen: [], code: "reopenRetry", message: "Trying again to reopen the agents that were not reopened." });
+  }
   /** Unknown (also a deleted agent, or a failed read) is not archived. */
   private async archived(agents: AgentPort, id: string): Promise<boolean> {
     return (await agents.isArchived?.(id).catch(() => false)) === true;
@@ -602,7 +620,7 @@ export class HandoffCoordinator {
    * switch, run it with --stop-agy limited to Paseo's own idle sessions, then reopen them.
    */
   private async pollAgyAuto() {
-    if (this.now() - this.lastAgyPlan < 60 || this.now() < this.agyRetryAt || !terminal(this.state.handoffs.agy) || agyStillClosed(this.state.handoffs.agy)) return;
+    if (this.now() - this.lastAgyPlan < 60 || this.now() < this.agyRetryAt || !terminal(this.state.handoffs.agy) || this.agyStillClosed(this.state.handoffs.agy)) return;
     const settings = await this.settings();
     if (!settings.closeAgyForAutomaticSwitch) return;
     this.lastAgyPlan = this.now();
@@ -913,6 +931,12 @@ export class HandoffCoordinator {
         }
         continue;
       }
+      if (busyStatus(snap) && h.provider === "agy") {
+        // Its old process was stopped by the switch, so a running agy agent already runs on the current login.
+        h.reopened.push(id);
+        this.say(`reload not needed agent=${shortId(id)} reason=already running again key=${logKey}`);
+        continue;
+      }
       if (busyStatus(snap)) {
         // reload() interrupts a running turn, so a busy agent waits for a later tick.
         waiting++;
@@ -946,19 +970,17 @@ export class HandoffCoordinator {
     };
     if (waiting > 0) {
       // Per-agent Codex reloads have no deadline: a running agent is reloaded whenever it becomes idle, for as long as
-      // this switch is the current one (a newer switch supersedes it). Only the daemon-restart and agy handoffs time out.
+      // this switch is the current one (a newer switch supersedes it). Only the daemon-restart handoff times out
+      // (a running agy agent is never waited for, see above).
       const perAgent = h.provider === "codex" && !h.restartDaemon;
       if (!perAgent && this.now() > h.deadline) {
-        const closed = h.provider === "agy";
         finished(`, ${waiting} still running after the wait, not reloaded`);
         this.stats.delete(h.id);
         this.update(h, {
-          phase: closed ? "failed" : "done",
+          phase: "done",
           waitingFor: 0,
           code: "reopenTimeout",
-          message: closed
-            ? `Reopened ${h.reopened.length}; ${waiting} stayed busy until the wait ended. Use Reopen agents when they are idle.`
-            : `Reopened ${h.reopened.length}; ${waiting} stayed busy until the wait ended and keep their current session. Reload them from Paseo when idle.`,
+          message: `Reopened ${h.reopened.length}; ${waiting} stayed busy until the wait ended and keep their current session. Reload them from Paseo when idle.`,
         });
         return;
       }
@@ -975,6 +997,7 @@ export class HandoffCoordinator {
       phase: failed ? "failed" : "done",
       waitingFor: 0,
       code: failed ? "reopenFailed" : "completed",
+      ...(failed ? { failedSince: h.failedSince ?? this.now() } : {}),
       message:
         (failed ? `Reopened ${h.reopened.length}; ${failed} could not be reopened (not listed, timed out or reload failed). Reopen them from Paseo.` : done) +
         (h.gone ? ` ${goneNote(h.gone)}` : ""),

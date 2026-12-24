@@ -44,6 +44,8 @@ export const handoffSchema = z.object({
   affected: z.array(id).max(256).default([]),
   reopened: z.array(id).max(256).default([]),
   failedReopen: z.array(id).max(256).default([]),
+  /** Unix seconds of the first failed reopen; agy retries and blocks new handoffs for an hour from then. */
+  failedSince: z.number().finite().optional(),
   /** Affected agents Paseo reports as archived; they are removed from `affected`, so there is nothing to reopen for them. */
   gone: z.number().int().min(0).optional(),
   daemonOutcome: z.string().max(64).nullable().default(null),

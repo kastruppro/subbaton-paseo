@@ -541,27 +541,20 @@ test("L3: an unreadable state file is set aside and reported once", async () => 
   assert.equal(future.coordinator.status().notice?.code, "stateUnreadable");
 });
 
-test("L5: reopening has a deadline and can be cancelled; closed agy agents stay reopenable", async () => {
-  const { cli, agents, coordinator, advance } = setup({ idleWaitMinutes: 1 });
-  agents.agents = [agent("a1", "antigravity")];
-  cli.processes = [proc(11)];
-  const original = cli.switchAccount.bind(cli);
-  cli.switchAccount = async (p, t, o) => {
-    agents.agents[0] = agent("a1", "antigravity", "running", true);
-    return original(p, t, o);
-  };
-  await coordinator.request("agy", target);
-  await coordinator.tick(agents);
-  assert.equal(coordinator.status().handoffs.agy?.phase, "reopening");
-  advance(61);
-  await coordinator.tick(agents);
-  const h = coordinator.status().handoffs.agy!;
-  assert.equal(h.phase, "failed");
-  assert.equal(h.code, "reopenTimeout");
-  assert.equal((await coordinator.control("agy", "reopen")).result.outcome, "success");
+test("L5: reopening can be cancelled and closed agy agents stay reopenable", async () => {
+  const { coordinator } = setup({}, persisted("reopening"));
   assert.equal((await coordinator.control("agy", "cancel")).result.outcome, "success");
   assert.equal(coordinator.status().handoffs.agy?.code, "reopenCancelled");
   assert.equal(coordinator.status().handoffs.agy?.phase, "failed");
+  assert.equal((await coordinator.control("agy", "reopen")).result.outcome, "success");
+});
+test("L5: reopening after a daemon restart still has a deadline", async () => {
+  const saved = persisted("reopening", { provider: "codex", target: null, restartDaemon: true, affected: ["c1"], deadline: 999 });
+  const { agents, coordinator } = setup({}, { ...saved, handoffs: { codex: saved.handoffs.agy, agy: null } });
+  agents.agents = [agent("c1", "codex", "running", true)];
+  await coordinator.tick(agents);
+  assert.equal(coordinator.status().handoffs.codex?.code, "reopenTimeout");
+  assert.equal(coordinator.status().handoffs.codex?.phase, "done");
 });
 
 test("agy: an incomplete ancestor chain without the Paseo PID is unattributable; a refused allowlist waits", async () => {
@@ -1551,3 +1544,73 @@ test("a failed first write of the event boundary is retried with the same bounda
   assert.equal(store.saved?.eventWatermark, 1000);
   assert.deepEqual(cli.eventReads, [1000]);
 });
+
+// R1: after a verified agy switch one agent that was not reloaded must not stop automatic agy switching for the night.
+const agySwitched = async (fail: boolean) => {
+  const ctx = setup();
+  ctx.agents.agents = [agent("a1", "antigravity"), agent("a2", "antigravity")];
+  ctx.cli.processes = [proc(11), proc(12)];
+  ctx.cli.plan = { ok: true, blockedOnlyByProcesses: true, target };
+  if (fail) ctx.agents.failReload.add("a2");
+  const run = async (seconds: number) => {
+    ctx.advance(seconds);
+    await ctx.coordinator.tick(ctx.agents);
+    return ctx.coordinator.status().handoffs.agy!;
+  };
+  return { ...ctx, run };
+};
+test("agy: an agent that is running after the switch counts as reopened, without a reload", async () => {
+  const { agents, cli, run } = await agySwitched(false);
+  const auto = cli.agyAutoRunOnce.bind(cli);
+  cli.agyAutoRunOnce = async (pids) => {
+    agents.agents[1] = agent("a2", "antigravity", "running", true);
+    return auto(pids);
+  };
+  const h = await run(61);
+  assert.equal(h.phase, "done");
+  assert.deepEqual(h.reopened, ["a1", "a2"]);
+  assert.deepEqual(agents.reloads, ["a1"]);
+});
+test("agy: a failed reload after a verified switch is tried again after 5 minutes", async () => {
+  const { agents, run } = await agySwitched(true);
+  assert.equal((await run(61)).code, "reopenFailed");
+  assert.equal((await run(200)).phase, "failed", "not before 5 minutes");
+  agents.failReload.clear();
+  const h = await run(101);
+  assert.equal(h.phase, "done");
+  assert.deepEqual(agents.reloads, ["a1", "a2"]);
+});
+test("agy: after an hour of failed reloads it stops retrying and no longer blocks", async () => {
+  const { agents, coordinator, run, logs } = await agySwitched(true);
+  const first = await run(61);
+  agents.agents = [agent("a1", "antigravity"), agent("a2", "antigravity")];
+  for (let i = 0; i < 11; i++) assert.equal((await run(300)).id, first.id);
+  assert.equal((await coordinator.request("agy", target)).result.code, "agentsStillClosed");
+  const tries = () => logs.filter((l) => /reload started agent=a2/.test(l)).length;
+  assert.equal(tries(), 12);
+  agents.failReload.clear();
+  const next = await run(301);
+  assert.notEqual(next.id, first.id, "the next automatic switch runs");
+});
+test("agy: the hour survives a restart, and Reopen starts it again", async () => {
+  const saved = persisted("failed", { code: "reopenTimeout", reopened: ["a1"], updatedAt: 500 });
+  const { agents, coordinator, advance } = setup({}, saved);
+  agents.agents = [agent("a1", "antigravity"), agent("a2", "antigravity")];
+  agents.failReload.add("a2");
+  await coordinator.tick(agents);
+  assert.equal(coordinator.status().handoffs.agy?.failedSince, 500);
+  advance(3600);
+  assert.equal((await coordinator.control("agy", "reopen")).result.outcome, "success");
+  await coordinator.tick(agents);
+  assert.equal((await coordinator.request("agy", target)).result.code, "agentsStillClosed");
+});
+for (const [phase, code] of [["uncertain", "uncertain"], ["failed", "stopFailed"], ["failed", "reopenCancelled"]] as const) {
+  test(`agy ${code}: is never retried by itself and keeps blocking`, async () => {
+    const { agents, coordinator, advance } = setup({}, persisted(phase, { code }));
+    agents.agents = [agent("a1", "antigravity"), agent("a2", "antigravity")];
+    advance(7200);
+    await coordinator.tick(agents);
+    assert.deepEqual(agents.reloads, []);
+    assert.equal((await coordinator.request("agy", target)).result.code, "agentsStillClosed");
+  });
+}

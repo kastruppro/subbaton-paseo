@@ -465,3 +465,13 @@ test("a waiting reload-only Codex handoff says agents wait to be reloaded, not t
   assert.equal(handoffRow(handoff({ ...reload, waitingFor: 3 }))!.text, "Switched · 3 Codex agents are waiting to be reloaded");
   assert.equal(handoffRow(handoff(reload))!.action, "cancel");
 });
+
+test("a handoff whose reopening did not finish does not call the switch failed", () => {
+  const target = "22222222-2222-4222-8222-222222222222";
+  for (const code of ["reopenFailed", "reopenTimeout", "reopenCancelled"]) {
+    const row = handoffRow(handoff({ phase: "failed", code, target }))!;
+    assert.equal(row.text, "Some agents were not reopened", code);
+    assert.equal(row.action, "details");
+  }
+  assert.equal(handoffRow(handoff({ phase: "failed", code: "stopFailed", target }))!.text, "Switch to Solo failed");
+});

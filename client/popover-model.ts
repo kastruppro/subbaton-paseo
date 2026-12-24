@@ -182,7 +182,8 @@ export function handoffRow(h: Handoff | null | undefined): RowLine | null {
   if (h.phase === "failed" || h.phase === "expired")
     return {
       kind: "danger", tone: "danger",
-      text: `Switch to ${alias} ${h.phase === "expired" ? "expired" : "failed"}`,
+      // The reopen codes are set after the switch itself was done with.
+      text: h.phase === "failed" && h.code?.startsWith("reopen") ? "Some agents were not reopened" : `Switch to ${alias} ${h.phase === "expired" ? "expired" : "failed"}`,
       action: "details",
     };
   return null;

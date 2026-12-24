@@ -129,6 +129,7 @@ const uuidLike = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
 const pidValue = (v: unknown) => (typeof v === "number" && Number.isInteger(v) && v > 0 && v < 2 ** 31 ? v : null);
 /** The CLI accepts 1 to 64 positive PIDs for --only-pids; launchd and the kernel are never listed. */
 const validPidList = (pids: number[]) => pids.length <= 64 && pids.every((p) => Number.isInteger(p) && p > 1 && p < 2 ** 31) && new Set(pids).size === pids.length;
+const unknownTarget: SwitchOutcome = { kind: "refused", code: "invalidInput", message: "The handoff target is not a known saved account." };
 export class SubBatonService {
   private cached: { value: StatusResult; at: number } | null = null;
   private pending: Promise<StatusResult> | null = null;
@@ -858,27 +859,33 @@ export class SubBatonService {
     }
     return { ok: true, processes: parsed };
   }
+  /** null when the known status has the target. Never reads anything, so it can sit right before a switch. */
+  private targetProblem(provider: Provider, target: string): SwitchOutcome | null {
+    // Unreadable is not the same as unknown: the handoff keeps waiting and tries again.
+    if (!this.knownStatus) return { kind: "busy", code: "statusUnreadable", message: "SubBaton status could not be read." };
+    return this.knownAccount(provider, target) ? null : unknownTarget;
+  }
+  async checkTarget(provider: HandoffProvider, target: string): Promise<SwitchOutcome | null> {
+    // The known accounts are memory only: after a plugin restart no client may have read them yet.
+    if (!this.knownStatus) await this.status();
+    return this.targetProblem(provider, target);
+  }
   /** Runs a handoff switch: fixed argv, verified outcome required, stop detection on refusal. */
   async handoffSwitch(provider: HandoffProvider, target: string, options: SwitchOptions): Promise<SwitchOutcome> {
     const pids = options.onlyPids ?? [];
     const validPids = validPidList(pids);
     const wrongScope = provider === "agy" ? options.restartDaemon === true : pids.length > 0;
-    const unknownTarget: SwitchOutcome = { kind: "refused", code: "invalidInput", message: "The handoff target is not a known saved account." };
     const running: SwitchOutcome = { kind: "busy", code: "busy", message: "Another SubBaton action is still running." };
     if (!/^[0-9a-f-]{36}$/i.test(target) || !validPids || wrongScope) return unknownTarget;
     if (this.mutating) return running;
-    // The known accounts are memory only: after a plugin restart no client may have read them yet.
-    if (!this.knownStatus) await this.status();
-    // Unreadable is not the same as unknown: the handoff keeps waiting and tries again.
-    if (!this.knownStatus) return { kind: "busy", code: "statusUnreadable", message: "SubBaton status could not be read." };
-    if (!this.knownAccount(provider, target)) return unknownTarget;
+    // Nothing may be awaited before the CLI call: the agents were just seen idle (checkTarget did the reading).
+    const problem = this.targetProblem(provider, target);
+    if (problem) return problem;
     // agy: stop exactly the Paseo-attributed PIDs; the CLI refuses if any other agy process runs.
     const flags =
       provider === "agy"
         ? pids.length ? ["--stop-agy", "--only-pids", pids.join(",")] : []
         : options.restartDaemon ? ["--restart-daemon"] : [];
-    // Checked again: another action may have started during the status read.
-    if (this.mutating) return running;
     this.mutating = true;
     this.invalidate();
     try {
@@ -1030,6 +1037,7 @@ export class SubBatonService {
         return read.ok && read.data ? { ok: true, events: read.data.events } : { ok: false };
       },
       knownAccount: (provider, target) => this.knownAccount(provider, target),
+      checkTarget: (provider, target) => this.checkTarget(provider, target),
     };
   }
 }

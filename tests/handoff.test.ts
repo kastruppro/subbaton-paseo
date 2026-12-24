@@ -84,6 +84,9 @@ class FakeCli implements HandoffCli {
   knownAccount(_p: string, t: string) {
     return t === target ? { alias: "home" } : null;
   }
+  async checkTarget(): Promise<SwitchOutcome | null> {
+    return null;
+  }
 }
 class MemoryStore {
   saved: HandoffState | null = null;

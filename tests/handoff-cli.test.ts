@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { scripted, ok, refused } from "./settings-fixtures.js";
 import { status } from "./fixtures.js";
+import { HandoffCoordinator } from "../server/handoff.js";
 
 const target = "11111111-1111-4111-8111-111111111111";
 const withStatus = async (provider: "codex" | "agy") => {
@@ -201,30 +202,60 @@ test("codex daemon pending and restart: fixed argv, fail closed", async () => {
 });
 
 
-test("after a restart handoff switch reads the status before it judges the target", async () => {
+test("after a restart the target check reads the status; the switch itself never reads", async () => {
   const { cli, service } = scripted();
   cli.on(["status"], ok({ ...status, providers: [{ ...status.providers[0], provider: "codex" }] }));
   cli.on(["codex", "switch"], ok({ outcome: "switched", postSwitchVerification: "verified" }));
+  assert.equal((await service.handoffSwitch("codex", target, {})).code, "statusUnreadable");
+  assert.equal(cli.calls.length, 0);
+  assert.equal(await service.checkTarget("codex", target), null);
   assert.equal((await service.handoffSwitch("codex", target, {})).kind, "switched");
   assert.deepEqual(cli.calls.map((c) => c.argv[0]), ["status", "codex"]);
-  // A target the loaded status does not know is still refused, without a CLI switch.
-  service.configurationChanged();
-  const unknown = await service.handoffSwitch("codex", "22222222-2222-4222-8222-222222222222", {});
-  assert.equal(unknown.kind, "refused");
-  assert.equal(cli.calls.at(-1)?.argv[0], "status");
+  // A target the loaded status does not know is refused.
+  assert.equal((await service.checkTarget("codex", "22222222-2222-4222-8222-222222222222"))?.kind, "refused");
 });
 
-test("handoff switch with an unreadable status is retried later, not called an unknown account", async () => {
-  const { cli, service } = scripted();
+test("an unreadable status is retried later, not called an unknown account", async () => {
+  const { cli, service, advance } = scripted();
   cli.on(["status"], refused("storageFailure"));
-  const out = await service.handoffSwitch("codex", target, {});
-  assert.equal(out.kind, "busy");
-  assert.equal(out.code, "statusUnreadable");
-  assert.doesNotMatch(out.message, /known saved account/);
-  assert.equal(cli.calls.filter((c) => c.argv[0] === "codex").length, 0);
-  // The service is free again and the next status read is used.
-  service.configurationChanged();
+  const out = await service.checkTarget("codex", target);
+  assert.equal(out?.kind, "busy");
+  assert.equal(out?.code, "statusUnreadable");
+  assert.doesNotMatch(out!.message, /known saved account/);
+  advance();
+  cli.on(["status"], ok({ ...status, providers: [{ ...status.providers[0], provider: "codex" }] }));
+  assert.equal(await service.checkTarget("codex", target), null);
+});
+
+// PR-1: nothing slow may sit between the final idle check and the CLI.
+const restartedCoordinator = (provider: "codex" | "agy") => {
+  const ctx = scripted();
+  let now = 1000;
+  const coordinator = new HandoffCoordinator(
+    ctx.service.handoffCli(),
+    { load: async () => null, save: async () => {} },
+    async () => ({ reloadCodexAfterAutomaticSwitch: true, restartCodexDaemon: provider === "codex", closeAgyForAutomaticSwitch: true, idleWaitMinutes: 30, resumeLimitedCodexAgents: false }),
+    () => now,
+    undefined,
+    { log: () => {} },
+  );
+  return { ...ctx, coordinator, later: (s: number) => (now += s) };
+};
+test("after a restart the status is read before the last idle check, never between it and the switch", async () => {
+  const { cli, service, coordinator } = restartedCoordinator("codex");
   cli.on(["status"], ok({ ...status, providers: [{ ...status.providers[0], provider: "codex" }] }));
   cli.on(["codex", "switch"], ok({ outcome: "switched", postSwitchVerification: "verified" }));
-  assert.equal((await service.handoffSwitch("codex", target, {})).kind, "switched");
+  await service.status();
+  await coordinator.request("codex", target);
+  service.configurationChanged(); // as after a plugin restart: no status in memory
+  const atList: number[] = [];
+  await coordinator.tick({
+    list: async () => {
+      atList.push(cli.calls.length);
+      return [{ id: "c1", provider: "codex", status: "idle", activeTurn: false }];
+    },
+    reload: async () => {},
+  });
+  assert.equal(cli.calls.at(-1)?.argv[0], "codex");
+  assert.equal(atList[1], cli.calls.length - 1, "the switch is the only CLI call after the final idle check");
 });

@@ -65,6 +65,8 @@ export interface HandoffCli {
   switchAccount(provider: HandoffProvider, target: string, options: SwitchOptions): Promise<SwitchOutcome>;
   events(since: number | null): Promise<{ ok: true; events: { id?: string; transaction?: string; target?: string; at: number; provider: string; kind: string }[] } | { ok: false }>;
   knownAccount(provider: HandoffProvider, target: string): { alias: string } | null;
+  /** Before a manual switch, while still waiting: may read the status. null: the target can be switched to. */
+  checkTarget(provider: HandoffProvider, target: string): Promise<SwitchOutcome | null>;
   /** agy auto plan: whether running agy processes are the only blocker of an automatic switch. */
   agyAutoPlan(): Promise<{ ok: true; blockedOnlyByProcesses: boolean; target: string | null; renewalOnly?: boolean } | { ok: false }>;
   /** agy auto run-once --stop-agy --only-pids. */
@@ -641,6 +643,18 @@ export class HandoffCoordinator {
   }
 
   private async waitAndSwitch(h: Handoff, agents: AgentPort) {
+    // Checked first: a status read may take seconds, and after the final idle check below only the switch may run.
+    if (h.trigger === "manual" && h.target !== null) {
+      const problem = await this.cli.checkTarget(h.provider, h.target);
+      if (problem?.kind === "busy") {
+        this.update(h, { code: problem.code, message: problem.message });
+        return;
+      }
+      if (problem) {
+        this.update(h, { phase: "failed", code: problem.code, message: `${problem.message} No agents were closed.` });
+        return;
+      }
+    }
     const mine = (await agents.list()).filter((a) => a.provider === paseoProviderId[h.provider]);
     // Each Paseo Codex agent has its own app-server, so a reload of one never affects another: Codex needs no
     // all-idle gate, running agents are reloaded one by one once they are idle (see reopen). Only the shared

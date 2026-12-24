@@ -19,6 +19,10 @@ class FakeAgents {
   agents: AgentSnapshot[] = [];
   reloads: string[] = [];
   failReload = new Set<string>();
+  archived = new Set<string>();
+  async isArchived(id: string) {
+    return this.archived.has(id);
+  }
   async list() {
     return this.agents.map((a) => ({ ...a }));
   }
@@ -311,8 +315,8 @@ test("reload failures and vanished agents are reported, not retried forever", as
   await coordinator.tick(agents);
   const h = coordinator.status().handoffs.codex!;
   assert.equal(h.phase, "failed");
-  assert.deepEqual(h.failedReopen, ["c1"]);
-  assert.deepEqual(h.affected, ["c1"], "the vanished agent is not offered for Reopen");
+  assert.deepEqual(h.failedReopen.sort(), ["c1", "c2"]);
+  assert.deepEqual(h.affected, ["c1", "c2"], "not listed is no proof: the agent stays on the record");
 });
 
 test("single flight: one handoff per provider and concurrent ticks never switch twice", async () => {
@@ -1123,7 +1127,7 @@ test("log: the agy renewal-only path, stoppedNoSwitch and the hold are logged", 
   assertLogSafe(logs);
 });
 
-test("H-L1: a vanished agent is counted as skipped, not failed", async () => {
+test("H-L1: an unlisted agent stays failed and the failed count never goes negative", async () => {
   const ctx = setup();
   ctx.agents.agents = [agent("x1", "antigravity")];
   ctx.cli.processes = [proc(11)];
@@ -1135,11 +1139,13 @@ test("H-L1: a vanished agent is counted as skipped, not failed", async () => {
   ctx.cli.switchAccount = async (p, t, o) => { hide = true; return switchOriginal(p, t, o); };
   await ctx.coordinator.tick(ctx.agents);
   await ctx.coordinator.tick(ctx.agents);
-  assert.equal(ctx.coordinator.status().handoffs.agy?.phase, "done");
-  assert.equal((await ctx.coordinator.control("agy", "reopen")).result.code, "nothingToReopen");
+  assert.equal(ctx.coordinator.status().handoffs.agy?.phase, "failed");
+  await ctx.coordinator.control("agy", "reopen");
+  await ctx.coordinator.tick(ctx.agents);
+  assert.ok(!ctx.logs.some((l) => /failed=-\d/.test(l)), ctx.logs.join("\n"));
   const finished = ctx.logs.filter((l) => /reopen finished/.test(l));
-  assert.equal(finished.length, 1, ctx.logs.join("\n"));
-  assert.ok(finished.every((l) => /skipped=1 \(1 gone or archived\) failed=0/.test(l)), finished.join("\n"));
+  assert.equal(finished.length, 2, ctx.logs.join("\n"));
+  assert.ok(finished.every((l) => /skipped=0 failed=1/.test(l)), finished.join("\n"));
 });
 test("H-L3: agy lines do not claim a closed agent starts on the new login", async () => {
   const { cli, agents, coordinator, logs } = setup();
@@ -1344,19 +1350,20 @@ const agyReopenFailed = async () => {
   assert.equal(ctx.coordinator.status().handoffs.agy?.phase, "failed");
   return ctx;
 };
-test("an agent that vanishes during the reopen ends the handoff as done, with nothing left to reopen", async () => {
+test("an agent archived during the reopen ends the handoff as done, with nothing left to reopen", async () => {
   const { agents, coordinator } = setup();
   agents.agents = [agent("c1", "codex"), agent("c2", "codex")];
   await coordinator.request("codex", target);
   const reload = agents.reload.bind(agents);
   agents.reload = async (id) => {
     agents.agents = agents.agents.filter((a) => a.id !== "c2");
+    agents.archived.add("c2");
     return reload(id);
   };
   await coordinator.tick(agents);
   const h = coordinator.status().handoffs.codex!;
   assert.equal(h.phase, "done");
-  assert.match(h.message, /Reopened 1 agent.*1 no longer exists/);
+  assert.match(h.message, /Reopened 1 agent.*1 agent is archived/);
   assert.deepEqual(h.affected, ["c1"]);
   assert.equal((await coordinator.control("codex", "reopen")).result.code, "nothingToReopen");
 });
@@ -1369,20 +1376,22 @@ test("agy: an agent archived after its failed reload stops blocking; the handoff
   assert.equal((await coordinator.request("agy", target)).result.code, "agentsStillClosed");
   cli.plan = { ok: true, blockedOnlyByProcesses: false, target: null };
   agents.agents = [agent("a1", "antigravity")];
+  agents.archived.add("a2");
   advance(61);
   await coordinator.tick(agents);
   const h = coordinator.status().handoffs.agy!;
   assert.equal(h.phase, "done");
-  assert.match(h.message, /1 no longer exists/);
+  assert.match(h.message, /1 agent is archived/);
   assert.deepEqual(h.affected, ["a1"]);
   assert.deepEqual(store.saved?.handoffs.agy?.affected, ["a1"]);
   assert.equal((await coordinator.control("agy", "reopen")).result.code, "nothingToReopen");
   assert.equal((await coordinator.request("agy", target)).result.outcome, "success");
 });
-test("agy: after a plugin restart a gone agent does not block the next automatic switch", async () => {
+test("agy: after a plugin restart an archived agent does not block the next automatic switch", async () => {
   const saved = persisted("failed", { code: "reopenFailed", reopened: ["a1"], failedReopen: ["a2"] });
   const { cli, agents, coordinator, advance } = setup({}, saved);
   agents.agents = [agent("a1", "antigravity")];
+  agents.archived.add("a2");
   cli.processes = [proc(11)];
   cli.plan = { ok: true, blockedOnlyByProcesses: true, target };
   advance(61);
@@ -1390,9 +1399,9 @@ test("agy: after a plugin restart a gone agent does not block the next automatic
   assert.equal(cli.autoRuns.length, 1);
 });
 for (const [phase, code] of [["uncertain", "uncertain"], ["failed", "stopFailed"]] as const) {
-  test(`agy ${code}: with every stopped agent gone the switch problem stays visible but nothing blocks`, async () => {
+  test(`agy ${code}: with every stopped agent archived the switch problem stays visible but nothing blocks`, async () => {
     const { agents, coordinator } = setup({}, persisted(phase, { code }));
-    agents.agents = [];
+    agents.archived = new Set(["a1", "a2"]);
     await coordinator.tick(agents);
     const h = coordinator.status().handoffs.agy!;
     assert.equal(h.phase, phase);
@@ -1401,9 +1410,9 @@ for (const [phase, code] of [["uncertain", "uncertain"], ["failed", "stopFailed"
     assert.equal((await coordinator.request("agy", target)).result.outcome, "success");
   });
 }
-test("agy: a failing agent list keeps the stopped agents on record", async () => {
+test("agy: a failing archive check keeps the stopped agents on record", async () => {
   const { agents, coordinator } = setup({}, persisted("uncertain"));
-  agents.list = async () => Promise.reject(new Error("timeout"));
+  agents.isArchived = async () => Promise.reject(new Error("timeout"));
   await coordinator.tick(agents);
   assert.deepEqual(coordinator.status().handoffs.agy?.affected, ["a1", "a2"]);
 });
@@ -1456,4 +1465,52 @@ test("an expired daemon restart does not claim that nothing was switched", async
   assert.equal(h.phase, "expired");
   assert.doesNotMatch(h.message, /Nothing was switched/);
   assert.match(h.message, /daemon was not restarted/);
+});
+
+// PR-2: missing from a list is no proof that an agent is gone.
+test("agy: a stopped agent left out of one list stays on record, keeps blocking and can be reopened", async () => {
+  const { cli, agents, coordinator, store, advance } = setup({}, persisted("failed", { code: "stopFailed" }));
+  cli.processes = [proc(11)];
+  cli.plan = { ok: true, blockedOnlyByProcesses: true, target };
+  agents.agents = [agent("a1", "antigravity")];
+  advance(61);
+  await coordinator.tick(agents);
+  assert.deepEqual(coordinator.status().handoffs.agy?.affected, ["a1", "a2"]);
+  assert.equal((await coordinator.request("agy", target)).result.code, "agentsStillClosed");
+  assert.equal(cli.autoRuns.length, 0);
+  agents.agents = [agent("a1", "antigravity"), agent("a2", "antigravity", "closed")];
+  assert.equal((await coordinator.control("agy", "reopen")).result.outcome, "success");
+  await coordinator.tick(agents);
+  assert.deepEqual(agents.reloads, ["a1", "a2"]);
+  assert.equal(coordinator.status().handoffs.agy?.phase, "done");
+  assert.ok(store.saved);
+});
+test("agy: an agent left out of the list while reopening can be reopened later", async () => {
+  const { agents, coordinator } = setup({}, persisted("reopening"));
+  agents.agents = [agent("a1", "antigravity")];
+  await coordinator.tick(agents);
+  const h = coordinator.status().handoffs.agy!;
+  assert.equal(h.phase, "failed");
+  assert.deepEqual(h.affected, ["a1", "a2"]);
+  assert.deepEqual(h.failedReopen, ["a2"]);
+  agents.agents.push(agent("a2", "antigravity", "closed"));
+  await coordinator.control("agy", "reopen");
+  await coordinator.tick(agents);
+  assert.deepEqual(agents.reloads, ["a1", "a2"]);
+});
+test("the Paseo adapter proves archiving per agent with a read, and never with a list", async () => {
+  const snapshots: Record<string, unknown> = { old: { agent: { id: "old", archivedAt: "2026-01-01" } }, live: { agent: { id: "live", archivedAt: null } }, deleted: null };
+  const port = paseoAgentPort({
+    agents: {
+      list: async () => ({ entries: [] }),
+      ref: (id: string) => ({ refresh: async () => snapshots[id] }),
+    },
+  })!;
+  assert.equal(await port.isArchived!("old"), true);
+  assert.equal(await port.isArchived!("live"), false);
+  assert.equal(await port.isArchived!("deleted"), false);
+});
+test("the Paseo adapter fails instead of returning part of the agent list", async () => {
+  const port = paseoAgentPort({ agents: { list: async () => ({ entries: [], pageInfo: { hasMore: true, nextCursor: null } }), ref: () => ({}) } })!;
+  await assert.rejects(port.list(), /incomplete/i);
 });

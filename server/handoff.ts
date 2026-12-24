@@ -16,7 +16,7 @@ import {
 // Idle-aware coordinated handoff (phase 6b part 2). It waits until every affected Paseo agent of the
 // provider is idle, lets the CLI switch (agy: --stop-agy stops the idle agy runtimes), then reopens
 // the affected agents with agent.reload(). It never interrupts a running turn on purpose, never
-// reopens with agent.refresh(), never touches Claude agents or terminal sessions, and persists every
+// reopens with agent.refresh() (only read, to see whether one agent is archived), never touches Claude agents or terminal sessions, and persists every
 // phase so a Paseo restart resumes or reports safely.
 
 export interface AgentSnapshot {
@@ -25,9 +25,12 @@ export interface AgentSnapshot {
   status: string;
   activeTurn: boolean;
 }
-/** The only agent operations the coordinator uses. There is deliberately no refresh() here. */
+/** The only agent operations the coordinator uses. There is deliberately no way to reopen with refresh(). */
 export interface AgentPort {
+  /** Live agents only (never archived ones). An agent missing here is not proven gone. */
   list(): Promise<AgentSnapshot[]>;
+  /** true only when Paseo positively reports this agent as archived (read only). */
+  isArchived?(id: string): Promise<boolean>;
   reload(id: string): Promise<void>;
   /** Only the limited-agent continuation sends a message (one explicit continuation, never a replay). */
   send?(id: string, text: string): Promise<void>;
@@ -158,7 +161,7 @@ const countByStatus = (agents: AgentSnapshot[]) => {
 /** A closed Codex agent starts on whichever login is active when it is opened; a closed agy agent is simply not running. */
 const closedNote = (provider: string) => (provider === "codex" ? "(closed: not loaded, starts on the new login when opened)" : "(closed: not running)");
 const agentCount = (n: number) => `${n} ${n === 1 ? "agent" : "agents"}`;
-const goneNote = (n: number) => `${n} no longer ${n === 1 ? "exists" : "exist"} (archived or removed), so there is nothing left to reopen for ${n === 1 ? "it" : "them"}.`;
+const goneNote = (n: number) => `${n} ${n === 1 ? "agent is" : "agents are"} archived, so there is nothing left to reopen for ${n === 1 ? "it" : "them"}.`;
 /** Only a wait for a running turn means busy agents; otherwise say what the last wait was about. */
 const expiryMessage = (h: Handoff) => {
   // A reload-only handoff never expires, so a Codex one without a target is a daemon restart after a switch.
@@ -451,10 +454,15 @@ export class HandoffCoordinator {
     return {
       list: () => withTimeout(port.list(), this.listTimeoutMs),
       reload: (id) => withTimeout(port.reload(id), this.reloadTimeoutMs),
+      isArchived: async (id) => (port.isArchived ? withTimeout(port.isArchived(id), this.listTimeoutMs) : false),
     };
   }
 
-  /** A gone or archived agent is taken off the record: there is nothing to reopen, so it neither blocks nor offers Reopen. */
+  /** Unknown (also a deleted agent, or a failed read) is not archived. */
+  private async archived(agents: AgentPort, id: string): Promise<boolean> {
+    return (await agents.isArchived?.(id).catch(() => false)) === true;
+  }
+  /** An archived agent is taken off the record: there is nothing to reopen, so it neither blocks nor offers Reopen. */
   private forget(h: Handoff, ids: string[]) {
     h.affected = h.affected.filter((id) => !ids.includes(id));
     h.failedReopen = h.failedReopen.filter((id) => !ids.includes(id));
@@ -466,22 +474,17 @@ export class HandoffCoordinator {
     if (!h || (h.phase !== "failed" && h.phase !== "uncertain")) return;
     const pending = h.affected.filter((id) => !h.reopened.includes(id));
     if (pending.length === 0) return;
-    let listed: Set<string>;
-    try {
-      listed = new Set((await agents.list()).map((a) => a.id));
-    } catch {
-      return; // unknown is not gone
-    }
-    const gone = pending.filter((id) => !listed.has(id));
+    const gone: string[] = [];
+    for (const id of pending) if (await this.archived(agents, id)) gone.push(id);
     if (gone.length === 0) return;
     this.forget(h, gone);
-    this.say(`agents gone or archived provider=${provider} count=${gone.length}, nothing to reopen for them key=${shortKey(h.switchKey ?? h.id)}`);
+    this.say(`agents archived provider=${provider} count=${gone.length}, nothing to reopen for them key=${shortKey(h.switchKey ?? h.id)}`);
     if (gone.length === pending.length) {
       // Only a reopen problem is solved by this; a failed or uncertain switch stays visible as such.
       if (h.phase === "failed" && ["reopenFailed", "reopenTimeout", "reopenCancelled"].includes(h.code ?? ""))
         this.update(h, { phase: "done", code: "completed", message: `Done. Reopened ${agentCount(h.reopened.length)}; ${goneNote(h.gone!)}` });
       else
-        this.update(h, { message: `${h.phase === "uncertain" ? "The switch result is unknown" : "The switch failed"}; check the login with the SubBaton CLI on the Mac. The closed agents no longer exist, so there is nothing to reopen.` });
+        this.update(h, { message: `${h.phase === "uncertain" ? "The switch result is unknown" : "The switch failed"}; check the login with the SubBaton CLI on the Mac. The closed agents are archived, so there is nothing to reopen.` });
     }
     await this.persist();
   }
@@ -888,8 +891,13 @@ export class HandoffCoordinator {
       // Review M1: read this agent's state immediately before its reload; earlier reloads take time.
       const snap = (await agents.list()).find((a) => a.id === id);
       if (!snap) {
-        this.forget(h, [id]);
-        this.say(`reload skipped agent=${shortId(id)} reason=agent gone or archived key=${logKey}`);
+        if (await this.archived(agents, id)) {
+          this.forget(h, [id]);
+          this.say(`reload skipped agent=${shortId(id)} reason=agent archived key=${logKey}`);
+        } else {
+          h.failedReopen.push(id);
+          this.say(`reload failed agent=${shortId(id)} reason=agent not listed key=${logKey}`);
+        }
         continue;
       }
       if (busyStatus(snap)) {
@@ -921,7 +929,7 @@ export class HandoffCoordinator {
     const finished = (extra = "") => {
       const loaded = h.reopened.length - stat.byRecovery;
       const gone = h.gone ?? 0;
-      this.say(`reopen finished provider=${h.provider} key=${logKey} reloaded=${loaded} skipped=${stat.byRecovery + gone}${stat.byRecovery ? ` (${stat.byRecovery} by the limited-agent recovery)` : ""}${gone ? ` (${gone} gone or archived)` : ""} failed=${h.failedReopen.length} closed=${stat.closed} ${closedNote(h.provider)}${extra}`);
+      this.say(`reopen finished provider=${h.provider} key=${logKey} reloaded=${loaded} skipped=${stat.byRecovery + gone}${stat.byRecovery ? ` (${stat.byRecovery} by the limited-agent recovery)` : ""}${gone ? ` (${gone} archived)` : ""} failed=${h.failedReopen.length} closed=${stat.closed} ${closedNote(h.provider)}${extra}`);
     };
     if (waiting > 0) {
       // Per-agent Codex reloads have no deadline: a running agent is reloaded whenever it becomes idle, for as long as
@@ -955,7 +963,7 @@ export class HandoffCoordinator {
       waitingFor: 0,
       code: failed ? "reopenFailed" : "completed",
       message:
-        (failed ? `Reopened ${h.reopened.length}; ${failed} could not be reopened (timed out or reload failed). Reopen them from Paseo.` : done) +
+        (failed ? `Reopened ${h.reopened.length}; ${failed} could not be reopened (not listed, timed out or reload failed). Reopen them from Paseo.` : done) +
         (h.gone ? ` ${goneNote(h.gone)}` : ""),
     });
   }
@@ -973,7 +981,7 @@ const agentEntry = z.object({
 interface PaseoAgentsLike {
   agents: {
     list(options: unknown): Promise<{ entries: unknown[]; pageInfo?: { hasMore?: boolean; nextCursor?: string | null } }>;
-    ref(id: string): { reload(options?: { requestId?: string }): Promise<unknown>; send(text: string): Promise<unknown> };
+    ref(id: string): { refresh(): Promise<{ agent?: { archivedAt?: string | null } } | null>; reload(options?: { requestId?: string }): Promise<unknown>; send(text: string): Promise<unknown> };
   };
 }
 /** Adapts the SDK's PaseoApi (from an RPC or hook context) to the coordinator's agent port. */
@@ -992,10 +1000,15 @@ export function paseoAgentPort(api: unknown): AgentPort | null {
           const a = parsed.data.agent;
           result.push({ id: a.id, provider: a.provider, status: a.status, activeTurn: !!a.activeTurn });
         }
-        if (!response.pageInfo?.hasMore || !response.pageInfo.nextCursor) return result;
+        if (!response.pageInfo?.hasMore) return result;
+        if (!response.pageInfo.nextCursor) throw new Error("Incomplete agent list.");
         cursor = response.pageInfo.nextCursor;
       }
       throw new Error("Too many agents to list safely.");
+    },
+    async isArchived(id) {
+      // refresh() only fetches the agent; reload() is what reopens it.
+      return !!(await paseo.agents.ref(id).refresh())?.agent?.archivedAt;
     },
     async reload(id) {
       await paseo.agents.ref(id).reload({ requestId: `subbaton-handoff-${id}` });

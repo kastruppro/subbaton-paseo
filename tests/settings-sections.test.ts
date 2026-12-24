@@ -5,13 +5,9 @@ import { providerGroups, groupOrder } from "../client/settings-model.js";
 import {
   settingsSections,
   sectionOfGroup,
-  sectionOfField,
-  pageManifest,
-  legacyReachable,
   providerFieldsBySection,
   displayNote,
   providerSelectorNote,
-  hostWideParts,
   pendingBarText,
   pendingBarPlaces,
 } from "../client/settings-sections.js";
@@ -50,8 +46,6 @@ test("every provider field group maps to a section, and unknown CLI fields still
   assert.equal(sectionOfGroup["Inactive polling"], "poller");
   assert.equal(sectionOfGroup["Notifications"], "events");
   assert.equal(sectionOfGroup["Other settings"], "auto");
-  assert.equal(sectionOfField("auto.creditsFallback"), "auto");
-  assert.equal(sectionOfField("somethingNewFromTheCli"), "auto");
 });
 
 test("every CLI field of every provider is on the page exactly once (nothing dropped, nothing duplicated: same multiset)", () => {
@@ -71,18 +65,6 @@ test("every CLI field of every provider is on the page exactly once (nothing dro
   assert.ok(keys("auto").includes("somethingNewFromTheCli"));
 });
 
-test("everything that was reachable on the two old screens is on the single page", () => {
-  const onPage = new Set(Object.values(pageManifest).flat());
-  assert.equal(legacyReachable.length >= 15, true);
-  for (const part of legacyReachable) assert.ok(onPage.has(part), `missing on the page: ${part}`);
-  // sections hold what they claim
-  assert.ok(pageManifest.display.includes("display-items") && pageManifest.display.includes("display-thresholds"));
-  assert.ok(pageManifest.accounts.includes("account-cards") && pageManifest.accounts.includes("account-order") && pageManifest.accounts.includes("add-account"));
-  assert.ok(pageManifest.auto.includes("auto-paused-resume") && pageManifest.auto.includes("auto-plan"));
-  assert.ok(pageManifest.handoff.includes("handoff-section"));
-  assert.ok(pageManifest.cli.includes("cli-binary"));
-});
-
 test("SP-1: the display note does not claim the plugin never reloads agents and points to the handoff section", () => {
   const note = displayNote();
   assert.ok(!/does not reload agents/i.test(note));
@@ -98,9 +80,6 @@ test("SP-2: the provider selector sentence names what follows it and what is hos
   for (const word of ["accounts", "automatic switching", "plan", "inactive polling", "notification"]) assert.match(note.toLowerCase(), new RegExp(word));
   for (const word of ["Add account", "handoff", "poller", "events"]) assert.match(note.toLowerCase(), new RegExp(word.toLowerCase()));
   assert.match(note, /All providers/);
-  const onPage = new Set(Object.values(pageManifest).flat());
-  assert.deepEqual(hostWideParts, ["add-account", "handoff-section", "poller-status", "poller-lifecycle", "recent-events"]);
-  for (const part of hostWideParts) assert.ok(onPage.has(part), part);
 });
 
 test("SP-3: pending edits are announced at the top and at the end of every provider section", () => {

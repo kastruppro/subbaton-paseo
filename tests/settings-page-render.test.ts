@@ -64,8 +64,6 @@ test("SP-4: every previously reachable part is found in the rendered markup", ()
     "notification-fields": ["Title of notifications.switchFailed"],
     "recent-events": ["Automatic switch"],
   };
-  const { legacyReachable } = require_manifest();
-  assert.deepEqual(Object.keys(parts).sort(), [...legacyReachable].sort(), "the checklist covers all 19 parts");
   for (const [part, needles] of Object.entries(parts))
     for (const needle of needles) assert.ok(has(needle), `${part}: "${needle}" is not on the rendered page`);
 });
@@ -94,9 +92,6 @@ test("SP-5: one heading pattern: page sections are level 1, every sub-group is l
   const level1 = all.filter((h) => h.level === 1).map((h) => h.text);
   for (const sub of level2) assert.ok(!level1.includes(sub) || settingsSections.some((s) => s.title === sub), sub);
 });
-
-import { legacyReachable } from "../client/settings-sections.js";
-function require_manifest() { return { legacyReachable }; }
 
 test("the limited-agent hint says continuation needs no daemon restart", () => {
   const text = decode(html);

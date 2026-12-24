@@ -183,7 +183,6 @@ export class HandoffCoordinator {
   private lastDaemonAttempt = -Infinity;
   private queuedTick: Promise<void> | null = null;
   private tickPort: AgentPort | null = null;
-  private running = false;
   agentApiSeen = false;
   /** Called once per verified Codex switch with a known identity (account = switch target, when known). */
   /** Shared with the limited-agent recovery: one reload per Codex agent per adopted switch. */
@@ -283,16 +282,7 @@ export class HandoffCoordinator {
   }
   /** Serialises every state change: single flight per provider and across ticks/requests. */
   private serial<T>(work: () => Promise<T>): Promise<T> {
-    const run = this.chain
-      .then(() => this.init())
-      .then(async () => {
-        this.running = true;
-        try {
-          return await work();
-        } finally {
-          this.running = false;
-        }
-      });
+    const run = this.chain.then(() => this.init()).then(work);
     this.chain = run.catch(() => undefined);
     return run;
   }
@@ -443,9 +433,6 @@ export class HandoffCoordinator {
       if (this.queuedTick === queued) this.queuedTick = null;
     });
     return queued;
-  }
-  isRunning() {
-    return this.running;
   }
   /** Bounds every SDK call so a stale PaseoApi cannot stall the coordinator. */
   private guard(port: AgentPort | null): AgentPort | null {

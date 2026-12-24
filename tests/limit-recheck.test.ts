@@ -660,3 +660,63 @@ test("stop ends the retries at once and starts no new recheck", async () => {
   await r.recovery.recheckIdle();
   assert.equal(rc.calls.length, 1);
 });
+
+/**
+ * One recheck series in which every account read, activation read, CLI call and nudge is an event.
+ * With `stopAt`, the plugin unloads while that event is pending (0: already during the collection wait).
+ */
+async function series(scenario: "fallback" | "accountChange" | "lateReport", stopAt = Infinity) {
+  const events: string[] = [];
+  let recovery: LimitedAgentRecovery;
+  let active = ACTIVE;
+  let calls = 0;
+  const clock = { t: 1000 };
+  const activations: Record<string, number> = { [ACTIVE]: 500 };
+  const event = (name: string) => {
+    events.push(name);
+    if (events.length === stopAt) recovery.stop();
+  };
+  const limit = async (id: string, openedAt: number) => {
+    const now = clock.t;
+    clock.t = openedAt;
+    recovery.sessionOpened(id, "create");
+    clock.t = now;
+    await recovery.turnBefore(agent(id), "t1");
+    await recovery.turnAfter(agent(id), "t1", failed);
+  };
+  const recheck: LimitRecheck = {
+    runOnceObserved: async (id) => {
+      event(`run-once:${id ?? "plain"}`);
+      calls++;
+      if (scenario === "fallback") return id ? { outcome: "invalidInput" } : switched;
+      if (calls > 1) return switched;
+      clock.t += 30;
+      if (scenario === "accountChange") {
+        active = NEXT;
+        activations[NEXT] = clock.t;
+        await limit("new", clock.t);
+        return busyReply;
+      }
+      await limit("current", 600);
+      return { outcome: "stay" };
+    },
+    onSwitched: () => event("switched"),
+  };
+  const accountUsage = async (id: string) => {
+    event("activation");
+    return { id, activatedAt: activations[id], windows: [] } as never;
+  };
+  recovery = new LimitedAgentRecovery(memoryStore(), async () => true, async () => (event("account"), active), () => clock.t, 30_000, () => {}, accountUsage, undefined, recheck, undefined, 1, 1);
+  await limit("a", scenario === "lateReport" ? 400 : 600);
+  if (stopAt === 0) recovery.stop();
+  await recovery.recheckIdle();
+  return events;
+}
+test("after stop nothing more starts, whatever await the series is in", async () => {
+  for (const scenario of ["fallback", "accountChange", "lateReport"] as const) {
+    const full = await series(scenario);
+    assert.equal(full.at(-1), "switched", scenario);
+    for (let stopAt = 0; stopAt < full.length; stopAt++)
+      assert.deepEqual(await series(scenario, stopAt), full.slice(0, stopAt), `${scenario}, stopped during event ${stopAt}: ${full[stopAt - 1] ?? "collection wait"}`);
+  }
+});

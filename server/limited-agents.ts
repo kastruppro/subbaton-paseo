@@ -304,9 +304,12 @@ export class LimitedAgentRecovery {
   private async runRecheck(recheck: LimitRecheck) {
     try {
       await new Promise((resolve) => setTimeout(resolve, this.recheckCollectMs));
+      // Every CLI step below is followed by a stop check: after stop() nothing more may start.
+      if (this.stopped) return;
       // Stays open for the whole series, so a limit that arrives while it runs joins it.
       const burst = this.burst ?? [];
       let account = await this.currentAccount().catch(() => null);
+      if (this.stopped) return;
       if (!account) return void this.say("recheck skipped reason=no active Codex account in the status");
       this.say(`recheck started provider=codex account=${short(account)}`);
       let activatedAt = await this.activationOf(account);
@@ -316,10 +319,12 @@ export class LimitedAgentRecovery {
       let busyLogged = false;
       while (!this.stopped) {
         const active = await this.currentAccount().catch(() => null);
+        if (this.stopped) return;
         if (active === account) seen = this.now();
         else if (active) {
           // Limits since the change belong to the new account: the old series ends and theirs starts.
           const since = await this.activationOf(active);
+          if (this.stopped) return;
           const newer = burst.filter((r) => r.at > seen && (since === undefined || r.at >= since));
           if (newer.length) {
             burst.splice(0, burst.length, ...newer);
@@ -346,8 +351,10 @@ export class LimitedAgentRecovery {
           // An older CLI does not know the flag: the immediate evaluation still runs, plain, once.
           flagSupported = false;
           fellBack = true;
+          if (this.stopped) return;
           decision = await withTimeout(recheck.runOnceObserved(null), this.recheckTimeoutMs);
         }
+        if (this.stopped) return;
         const busy = isBusy(decision);
         // Retries are silent: the first busy answer and the end result are logged.
         if (!busy || !busyLogged) {

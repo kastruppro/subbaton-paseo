@@ -419,8 +419,13 @@ export class HandoffCoordinator {
         try {
           await this.step(h, agents);
         } catch {
-          // An agent API failure leaves the phase as it is; the next tick retries.
-          this.update(h, { code: "agentApiUnavailable", message: "Paseo's agent API did not answer; retrying." });
+          if (h.phase === "switching") {
+            // Only a throw after the CLI was started gets here: the result is unknown and it must not run again.
+            this.update(h, { phase: "uncertain", code: "uncertain", message: "An error interrupted the handoff after the SubBaton switch was started. Check the active account and pending recovery with the SubBaton CLI on the Mac, then use Reopen agents." });
+          } else {
+            // An agent API failure leaves the phase as it is; the next tick retries.
+            this.update(h, { code: "agentApiUnavailable", message: "Paseo's agent API did not answer; retrying." });
+          }
         }
         await this.persist();
       }
@@ -728,9 +733,16 @@ export class HandoffCoordinator {
     } else if (h.restartDaemon) options.restartDaemon = true;
     // Persist the affected set before the CLI runs so a crash can be reported precisely.
     this.update(h, { phase: "switching", affected, waitingFor: 0, code: "switching", message: h.provider === "agy" && h.trigger === "automaticSwitch" && h.target === null ? `Closing ${affected.length} idle agy ${affected.length === 1 ? "agent" : "agents"}, renewing candidate accounts (up to 10 minutes) and switching.` : h.provider === "agy" && affected.length ? `Closing ${affected.length} idle agy ${affected.length === 1 ? "agent" : "agents"} and switching.` : "Switching." });
-    await this.persist();
-    // Review L1: re-check right before the CLI runs; anything busy or a changed idle set goes back to waiting.
-    const again = (await agents.list()).filter((a) => a.provider === paseoProviderId[h.provider]);
+    let again: AgentSnapshot[];
+    try {
+      await this.persist();
+      // Review L1: re-check right before the CLI runs; anything busy or a changed idle set goes back to waiting.
+      again = (await agents.list()).filter((a) => a.provider === paseoProviderId[h.provider]);
+    } catch {
+      // The CLI has not run, so nothing is stopped or switched and a later tick may try again.
+      this.update(h, { phase: "waiting", affected: [], code: "switchNotStarted", message: "Saving the handoff or reading Paseo's agents failed before the switch. Nothing was stopped or switched; retrying." });
+      return;
+    }
     const idleNow = again.filter((a) => reloadable(h.provider, a)).map((a) => a.id).sort();
     if (!perAgent && (again.some(busyStatus) || idleNow.join() !== [...affected].sort().join())) {
       this.update(h, { phase: "waiting", affected: [], code: "becameBusy", message: "An agent started a turn or the set of agents changed; waiting again." });

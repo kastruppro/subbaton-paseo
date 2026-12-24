@@ -107,10 +107,11 @@ const setup = (settings: Partial<HandoffSettings> = {}, initial: unknown = null,
   const store = new MemoryStore(initial, failLoad);
   const logs: string[] = [];
   let now = 1000;
+  const faults = { settings: false };
   const coordinator = new HandoffCoordinator(
     cli,
     store,
-    async () => ({ reloadCodexAfterAutomaticSwitch: true, restartCodexDaemon: false, closeAgyForAutomaticSwitch: true, idleWaitMinutes: 30, resumeLimitedCodexAgents: true, ...settings }),
+    async () => faults.settings ? Promise.reject(new Error("settings unreadable")) : ({ reloadCodexAfterAutomaticSwitch: true, restartCodexDaemon: false, closeAgyForAutomaticSwitch: true, idleWaitMinutes: 30, resumeLimitedCodexAgents: true, ...settings }),
     () => now,
     (() => {
       let n = 0;
@@ -118,7 +119,7 @@ const setup = (settings: Partial<HandoffSettings> = {}, initial: unknown = null,
     })(),
     { paseoAnchor: paseoPid, log: (line: string) => void logs.push(line), ...options },
   );
-  return { cli, agents, store, coordinator, logs, advance: (s: number) => (now += s) };
+  return { cli, agents, store, coordinator, logs, faults, advance: (s: number) => (now += s) };
 };
 
 test("agy: waits for idle, stops only via the CLI, switches, then reloads only the affected agy agents", async () => {
@@ -1148,3 +1149,90 @@ test("H-L3: agy lines do not claim a closed agent starts on the new login", asyn
   assert.ok(logs.some((l) => /switch adopted provider=agy .*agents \(counted before the switch\) idle=1 error=0 running=0 closed=1 \(closed: not running\)/.test(l)), logs.join("\n"));
   assert.ok(!logs.some((l) => /provider=agy/.test(l) && /starts on the new login/.test(l)), logs.join("\n"));
 });
+
+// Audit 2026-12-24 finding 3: nothing that throws may leave a handoff in "switching".
+const readyHandoff = async (provider: "codex" | "agy") => {
+  const ctx = setup();
+  ctx.agents.agents = [agent("a1", provider === "agy" ? "antigravity" : "codex")];
+  if (provider === "agy") ctx.cli.processes = [proc(11)];
+  ctx.cli.outcome = { kind: "switched", code: "switched", message: "Switched.", transaction: "T1" };
+  await ctx.coordinator.request(provider, target);
+  return ctx;
+};
+type Ready = Awaited<ReturnType<typeof readyHandoff>>;
+const failSaveOnce = (ctx: Ready, when: (state: HandoffState) => boolean) => {
+  const save = ctx.store.save.bind(ctx.store);
+  let failed = false;
+  ctx.store.save = async (state) => {
+    if (!failed && when(state)) {
+      failed = true;
+      throw new Error("disk full");
+    }
+    return save(state);
+  };
+};
+const beforeCli: Record<string, (ctx: Ready, provider: "codex" | "agy") => void> = {
+  "the second agent list": (ctx) => {
+    const list = ctx.agents.list.bind(ctx.agents);
+    let calls = 0;
+    ctx.agents.list = async () => {
+      if (++calls === 2) throw new Error("timeout");
+      return list();
+    };
+  },
+  "the save": (ctx, provider) => failSaveOnce(ctx, (s) => s.handoffs[provider]?.phase === "switching"),
+};
+const afterCli: Record<string, (ctx: Ready) => void> = {
+  "the CLI call itself": (ctx) => {
+    const run = ctx.cli.switchAccount.bind(ctx.cli);
+    ctx.cli.switchAccount = async (p, t, o) => {
+      await run(p, t, o);
+      throw new Error("lost");
+    };
+  },
+  "the settings read after the CLI": (ctx) => {
+    const run = ctx.cli.switchAccount.bind(ctx.cli);
+    ctx.cli.switchAccount = async (p, t, o) => {
+      ctx.faults.settings = true;
+      return run(p, t, o);
+    };
+  },
+};
+for (const provider of ["codex", "agy"] as const) {
+  for (const [name, fail] of Object.entries(beforeCli)) {
+    test(`${provider}: a throw in ${name} before the CLI goes back to waiting with nothing stopped, then switches once`, async () => {
+      const ctx = await readyHandoff(provider);
+      fail(ctx, provider);
+      await ctx.coordinator.tick(ctx.agents);
+      const h = ctx.coordinator.status().handoffs[provider]!;
+      assert.equal(h.phase, "waiting");
+      assert.deepEqual(h.affected, []);
+      assert.equal(ctx.cli.switches.length, 0);
+      await ctx.coordinator.tick(ctx.agents);
+      assert.equal(ctx.coordinator.status().handoffs[provider]?.phase, "done");
+      assert.equal(ctx.cli.switches.length, 1);
+    });
+  }
+  const after = { ...afterCli };
+  // Only Codex saves between the CLI call and the phase change (the handled transaction).
+  if (provider === "codex") after["the save after the CLI"] = (ctx) => failSaveOnce(ctx, () => ctx.cli.switches.length > 0);
+  for (const [name, fail] of Object.entries(after)) {
+    test(`${provider}: a throw in ${name} ends uncertain, keeps the agents and never runs the CLI again`, async () => {
+      const ctx = await readyHandoff(provider);
+      fail(ctx);
+      await ctx.coordinator.tick(ctx.agents);
+      ctx.faults.settings = false;
+      for (let i = 0; i < 3; i++) {
+        ctx.advance(3600);
+        await ctx.coordinator.tick(ctx.agents);
+      }
+      const h = ctx.coordinator.status().handoffs[provider]!;
+      assert.equal(h.phase, "uncertain");
+      assert.deepEqual(h.affected, ["a1"]);
+      assert.equal(ctx.store.saved?.handoffs[provider]?.phase, "uncertain");
+      assert.equal(ctx.cli.switches.length, 1);
+      assert.deepEqual(ctx.agents.reloads, []);
+      assert.equal((await ctx.coordinator.control(provider, "reopen")).result.outcome, "success");
+    });
+  }
+}

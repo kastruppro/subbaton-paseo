@@ -200,3 +200,31 @@ test("codex daemon pending and restart: fixed argv, fail closed", async () => {
   assert.equal(await service.codexDaemonRestart(), "unknown");
 });
 
+
+test("after a restart handoff switch reads the status before it judges the target", async () => {
+  const { cli, service } = scripted();
+  cli.on(["status"], ok({ ...status, providers: [{ ...status.providers[0], provider: "codex" }] }));
+  cli.on(["codex", "switch"], ok({ outcome: "switched", postSwitchVerification: "verified" }));
+  assert.equal((await service.handoffSwitch("codex", target, {})).kind, "switched");
+  assert.deepEqual(cli.calls.map((c) => c.argv[0]), ["status", "codex"]);
+  // A target the loaded status does not know is still refused, without a CLI switch.
+  service.configurationChanged();
+  const unknown = await service.handoffSwitch("codex", "22222222-2222-4222-8222-222222222222", {});
+  assert.equal(unknown.kind, "refused");
+  assert.equal(cli.calls.at(-1)?.argv[0], "status");
+});
+
+test("handoff switch with an unreadable status is retried later, not called an unknown account", async () => {
+  const { cli, service } = scripted();
+  cli.on(["status"], refused("storageFailure"));
+  const out = await service.handoffSwitch("codex", target, {});
+  assert.equal(out.kind, "busy");
+  assert.equal(out.code, "statusUnreadable");
+  assert.doesNotMatch(out.message, /known saved account/);
+  assert.equal(cli.calls.filter((c) => c.argv[0] === "codex").length, 0);
+  // The service is free again and the next status read is used.
+  service.configurationChanged();
+  cli.on(["status"], ok({ ...status, providers: [{ ...status.providers[0], provider: "codex" }] }));
+  cli.on(["codex", "switch"], ok({ outcome: "switched", postSwitchVerification: "verified" }));
+  assert.equal((await service.handoffSwitch("codex", target, {})).kind, "switched");
+});

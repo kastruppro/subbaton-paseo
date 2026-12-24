@@ -863,14 +863,22 @@ export class SubBatonService {
     const pids = options.onlyPids ?? [];
     const validPids = validPidList(pids);
     const wrongScope = provider === "agy" ? options.restartDaemon === true : pids.length > 0;
-    if (!/^[0-9a-f-]{36}$/i.test(target) || !validPids || wrongScope || !this.knownAccount(provider, target))
-      return { kind: "refused", code: "invalidInput", message: "The handoff target is not a known saved account." };
+    const unknownTarget: SwitchOutcome = { kind: "refused", code: "invalidInput", message: "The handoff target is not a known saved account." };
+    const running: SwitchOutcome = { kind: "busy", code: "busy", message: "Another SubBaton action is still running." };
+    if (!/^[0-9a-f-]{36}$/i.test(target) || !validPids || wrongScope) return unknownTarget;
+    if (this.mutating) return running;
+    // The known accounts are memory only: after a plugin restart no client may have read them yet.
+    if (!this.knownStatus) await this.status();
+    // Unreadable is not the same as unknown: the handoff keeps waiting and tries again.
+    if (!this.knownStatus) return { kind: "busy", code: "statusUnreadable", message: "SubBaton status could not be read." };
+    if (!this.knownAccount(provider, target)) return unknownTarget;
     // agy: stop exactly the Paseo-attributed PIDs; the CLI refuses if any other agy process runs.
     const flags =
       provider === "agy"
         ? pids.length ? ["--stop-agy", "--only-pids", pids.join(",")] : []
         : options.restartDaemon ? ["--restart-daemon"] : [];
-    if (this.mutating) return { kind: "busy", code: "busy", message: "Another SubBaton action is still running." };
+    // Checked again: another action may have started during the status read.
+    if (this.mutating) return running;
     this.mutating = true;
     this.invalidate();
     try {

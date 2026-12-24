@@ -96,3 +96,18 @@ test("SP-5: one heading pattern: page sections are level 1, every sub-group is l
 
 import { legacyReachable } from "../client/settings-sections.js";
 function require_manifest() { return { legacyReachable }; }
+
+test("the limited-agent hint says continuation needs no daemon restart", () => {
+  const text = decode(html);
+  assert.ok(text.includes("After a verified Codex switch, agents whose latest turn hit a usage limit are reloaded and get one message to continue the previous task. No daemon restart is needed."));
+  assert.ok(!text.includes("nothing is continued"));
+});
+
+test("only a flapping pause says it resumes by itself", async () => {
+  const note = "It resumes by itself within an hour.";
+  assert.ok(decode(html).includes(note));
+  const raw = claude() as unknown as { auto: { pauseReason: string } };
+  raw.auto.pauseReason = "uncertain";
+  const other = decode((await loadRenderer())(normalizeDocument(settingsDocument(raw))));
+  assert.ok(other.includes("Reason: uncertain") && !other.includes(note));
+});

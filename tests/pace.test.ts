@@ -117,7 +117,7 @@ test("tab dot is the worst active tone, including health", () => {
     enabled: true,
     windows: [window(), window("seven_day", { usedPercent: 95 })],
   } as Account;
-  assert.equal(accountTone(account, 75, 90), "danger");
+  assert.equal(accountTone(account, 75, 90, 4500), "danger");
   assert.equal(
     accountTone({ ...account, health: "needsLogin", windows: [] }, 75, 90),
     "danger",
@@ -125,6 +125,17 @@ test("tab dot is the worst active tone, including health", () => {
   assert.equal(accountTone(undefined, 75, 90), "unknown");
 });
 
+test("row dot ignores a window whose reset has passed, like the badge", () => {
+  const now = 10_000;
+  const account = { health: "ok", enabled: true, active: true, windows: [window("five_hour", { usedPercent: 100, resetsAt: now - 60 })] } as Account;
+  assert.equal(accountTone(account, 75, 90, now), "normal");
+  assert.equal(rowGlyph(account, 75, 90, now), "ok");
+  // Still ahead, or an inferred reset (presumed fresh): the reading counts.
+  assert.equal(accountTone({ ...account, windows: [window("five_hour", { usedPercent: 100, resetsAt: now + 60 })] }, 75, 90, now), "danger");
+  assert.equal(accountTone({ ...account, windows: [window("five_hour", { usedPercent: 100, resetsAt: now - 60, inferred: true })] }, 75, 90, now), "danger");
+});
+
+import { rowGlyph } from "../client/popover-model.js";
 import { statusSchema } from "../shared/contracts.js";
 import { status } from "./fixtures.js";
 test("cache contract retains optional Codex duration and summary warnings without rejecting unknown duration", () => {

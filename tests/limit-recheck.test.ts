@@ -548,14 +548,82 @@ test("a busy recheck is retried for the same account until the CLI runs it", asy
     assert.deepEqual(rc.calls, [`run-once:${ACTIVE}`, `run-once:${ACTIVE}`, "switched"], busy.outcome);
   }
 });
-test("busy retries are capped", async () => {
-  const rc = answering([{ outcome: "busy" }]);
-  const r = retrying(rc);
+/** Each retry comes one interval of fake time later; `during` runs inside the call with its number. */
+function timed(answer: (call: number) => Reply, during: (call: number, r: ReturnType<typeof retrying>) => unknown = () => {}, active: () => string | null = () => ACTIVE, activations: Record<string, number> = { [ACTIVE]: 500 }) {
+  const calls: string[] = [];
+  const logs: string[] = [];
+  const clock = { t: 1000 };
+  let r: ReturnType<typeof retrying>;
+  const recheck: LimitRecheck = {
+    runOnceObserved: async (id) => {
+      calls.push(`run-once:${id ?? "plain"}`);
+      if (calls.length > 1) clock.t += 30;
+      await during(calls.length, r);
+      return answer(calls.length);
+    },
+  };
+  const accountUsage = async (id: string) => ({ id, activatedAt: activations[id], windows: [] }) as never;
+  const recovery = new LimitedAgentRecovery(memoryStore(), async () => true, async () => active(), () => clock.t, 30_000, (l) => void logs.push(l), accountUsage, undefined, recheck, undefined, 1, 1);
+  r = { recovery, clock, logs };
+  return { ...r, calls };
+}
+/** An agent opened now that hits the limit now. */
+const limitNow = async (r: ReturnType<typeof retrying>, id: string) => {
+  r.recovery.sessionOpened(id, "create");
+  await r.recovery.turnBefore(agent(id), "t1");
+  await r.recovery.turnAfter(agent(id), "t1", failed);
+};
+const busyReply: Reply = { outcome: "busy" };
+
+test("busy retries last through a 10 minute agy renewal and log only the first answer and the result", async () => {
+  const r = timed((n) => (n <= 20 ? busyReply : switched));
   await limited(r);
   await r.recovery.recheckIdle();
-  assert.equal(rc.calls.length, 4);
+  assert.equal(r.calls.length, 21);
+  assert.equal(r.logs.filter((l) => /decision=busy/.test(l)).length, 1, r.logs.join("\n"));
+  assert.equal(r.logs.filter((l) => /recheck busy, retrying/.test(l)).length, 1);
+  assert.equal(r.logs.filter((l) => /decision=switched/.test(l)).length, 1);
+});
+test("busy retries end after 12 minutes", async () => {
+  const r = timed(() => busyReply);
+  await limited(r);
+  await r.recovery.recheckIdle();
+  assert.equal(r.calls.length, 25);
   assert.ok(has(r, /recheck gave up reason=busy/), r.logs.join("\n"));
 });
+const NEXT = "22222222-2222-4222-8222-222222222222";
+/** The login changes to NEXT during call 2 and an agent on it hits the limit during `limitCall`. */
+const switching = (limitCall: number, answer: (call: number) => Reply, activations: Record<string, number>) => {
+  let active = ACTIVE;
+  return timed(
+    answer,
+    async (n, r) => {
+      if (n === 2) {
+        active = NEXT;
+        activations[NEXT] = r.clock.t;
+      }
+      if (n === limitCall) {
+        r.clock.t += 1;
+        await limitNow(r, "new");
+      }
+    },
+    () => active,
+    activations,
+  );
+};
+test("a limit on the new account during the retries is reported for that account", async () => {
+  const r = switching(3, (n) => (n <= 3 ? busyReply : switched), { [ACTIVE]: 500 });
+  await limited(r);
+  await r.recovery.recheckIdle();
+  assert.deepEqual(r.calls, [`run-once:${ACTIVE}`, `run-once:${ACTIVE}`, "run-once:plain", `run-once:${NEXT}`], r.logs.join("\n"));
+});
+test("a limit on the new account during the call that ends the old series is not lost", async () => {
+  const r = switching(3, (n) => (n <= 2 ? busyReply : { outcome: "stay", reason: "belowThreshold" }), { [ACTIVE]: 500 });
+  await limited(r);
+  await r.recovery.recheckIdle();
+  assert.deepEqual(r.calls, [`run-once:${ACTIVE}`, `run-once:${ACTIVE}`, "run-once:plain", `run-once:${NEXT}`], r.logs.join("\n"));
+});
+
 test("a retry after an account change does not report the old limit for the new account", async () => {
   let active = ACTIVE;
   const rc = answering([{ outcome: "busy" }, { outcome: "stay", reason: "belowThreshold" }]);

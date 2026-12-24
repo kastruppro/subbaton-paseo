@@ -1081,12 +1081,53 @@ test("log: a failed reload, a vanished agent and a reload done by the recovery a
   agents.agents = [agent("f1aaaaaaaa", "codex"), agent("f2bbbbbbbb", "codex")];
   agents.failReload.add("f1aaaaaaaa");
   coordinator.ledger.claim("txn:T8", "f2bbbbbbbb"); // the limited-agent recovery got there first
+  coordinator.ledger.finish("txn:T8", "f2bbbbbbbb", true);
   await coordinator.request("codex", target);
   await coordinator.tick(agents);
   assert.ok(hasLine(logs, /reload failed agent=f1aaaaaa key=txn:T8/));
   assert.ok(hasLine(logs, /reload skipped agent=f2bbbbbb reason=already reloaded for this switch by the limited-agent recovery/));
   assert.ok(hasLine(logs, /reopen finished provider=codex key=txn:T8 reloaded=0 skipped=1 \(1 by the limited-agent recovery\) failed=1/), logs.join("\n"));
   assertLogSafe(logs);
+});
+// A failed reload does not count as the one reload of this switch, and a running one is not yet one.
+const twoCodex = () => {
+  const ctx = setup();
+  ctx.agents.agents = [agent("c1", "codex"), agent("c2", "codex")];
+  return ctx;
+};
+test("Reopen agents reloads an agent whose reload failed, instead of counting it as reopened", async () => {
+  const { agents, coordinator } = twoCodex();
+  agents.failReload.add("c1");
+  await coordinator.request("codex", target);
+  await coordinator.tick(agents);
+  assert.equal(coordinator.status().handoffs.codex?.code, "reopenFailed");
+  agents.failReload.clear();
+  await coordinator.control("codex", "reopen");
+  await coordinator.tick(agents);
+  assert.deepEqual(agents.reloads, ["c2", "c1"]);
+  assert.equal(coordinator.status().handoffs.codex?.phase, "done");
+});
+test("an agent whose reload by the recovery failed is reloaded by the handoff", async () => {
+  const { agents, coordinator } = twoCodex();
+  coordinator.ledger.claim("h1", "c1");
+  coordinator.ledger.finish("h1", "c1", false);
+  await coordinator.request("codex", target);
+  await coordinator.tick(agents);
+  assert.deepEqual(agents.reloads, ["c1", "c2"]);
+  assert.equal(coordinator.status().handoffs.codex?.phase, "done");
+});
+test("an agent the recovery is still reloading is waited for, not counted as reopened", async () => {
+  const { agents, coordinator } = twoCodex();
+  coordinator.ledger.claim("h1", "c1");
+  await coordinator.request("codex", target);
+  await coordinator.tick(agents);
+  assert.equal(coordinator.status().handoffs.codex?.phase, "reopening");
+  assert.deepEqual(coordinator.status().handoffs.codex?.reopened, ["c2"]);
+  coordinator.ledger.finish("h1", "c1", true);
+  await coordinator.tick(agents);
+  assert.equal(coordinator.status().handoffs.codex?.phase, "done");
+  assert.deepEqual(coordinator.status().handoffs.codex?.reopened, ["c2", "c1"]);
+  assert.deepEqual(agents.reloads, ["c2"], "never a second reload after one that worked");
 });
 test("log: a superseded reopening handoff is logged", async () => {
   const { cli, agents, coordinator, advance, logs } = setup();

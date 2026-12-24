@@ -965,6 +965,10 @@ export class HandoffCoordinator {
       // One reload per Codex agent per adopted switch, shared with the limited-agent recovery.
       const key = h.provider === "codex" ? (h.switchKey ?? h.id) : null;
       if (key !== null && !this.ledger.claim(key, id)) {
+        if (this.ledger.state(key, id) === "inflight") {
+          waiting++; // the recovery is reloading it now; a later tick sees how that went
+          continue;
+        }
         h.reopened.push(id);
         stat.byRecovery++;
         this.say(`reload skipped agent=${shortId(id)} reason=already reloaded for this switch by the limited-agent recovery key=${logKey}`);

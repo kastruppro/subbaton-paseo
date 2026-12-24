@@ -1,5 +1,5 @@
 // One reload per Codex agent per adopted switch. The idle-aware handoff and the limited-agent recovery
-// share one ledger: whoever claims an agent first reloads it, the other never reloads it again.
+// share one ledger: whoever claims an agent first reloads it; a failed reload does not count as that one.
 // In memory only; a restart forgets it (a handoff resumed after a restart reloads at most once more).
 
 export type ReloadState = "inflight" | "done" | "failed";
@@ -16,7 +16,8 @@ export class ReloadLedger {
       // Keep only the newest switches.
       for (const old of [...this.switches.keys()].slice(0, Math.max(0, this.switches.size - 20))) this.switches.delete(old);
     }
-    if (agents.has(agentId)) return false;
+    const state = agents.get(agentId);
+    if (state === "inflight" || state === "done") return false;
     agents.set(agentId, "inflight");
     return true;
   }

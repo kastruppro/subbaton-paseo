@@ -242,10 +242,14 @@ export function windowPresentation(
     accessibility: `${window.label}: ${passed ? "unknown after reset" : percentText(window.usedPercent, old, window.inferred)} used${old ? ", stale reading" : ""}. ${reset}. Absolute reset ${timestamp(window.resetsAt)}. Last read ${relativeAge(window.fetchedAt, now)} (${timestamp(window.fetchedAt !== null && window.fetchedAt > 0 ? window.fetchedAt : null)}).`,
   };
 }
+/** Windows whose reading still stands: a passed reset makes it outdated, unless the CLI already presumes it fresh. */
+export const liveWindows = (account: Account, now: number) =>
+  account.windows.filter((w) => w.inferred || w.resetsAt === null || w.resetsAt > now);
 export function accountTone(
   account: Account | undefined,
   warning: number,
   danger: number,
+  now = Date.now() / 1000,
 ) {
   if (!account) return "unknown";
   const tones = [
@@ -256,7 +260,7 @@ export function accountTone(
         : account.health === "attention"
           ? "warning"
           : "unknown",
-    ...account.windows.map((w) =>
+    ...liveWindows(account, now).map((w) =>
       severity(w.usedPercent, false, warning, danger),
     ),
   ];

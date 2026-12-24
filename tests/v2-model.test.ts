@@ -168,8 +168,8 @@ test("manual switch to an attention account is allowed without extra warning", (
 
 test("row glyph rates the worst window", () => {
   assert.equal(rowGlyph(undefined, 80, 100), "mute");
-  assert.equal(rowGlyph(acct({ windows: [win("five_hour", { usedPercent: 4 })] }), 80, 100), "ok");
-  assert.equal(rowGlyph(acct({ windows: [win("five_hour", { usedPercent: 4 }), win("gemini:5h", { usedPercent: 85 })] }), 80, 100), "warn");
+  assert.equal(rowGlyph(acct({ windows: [win("five_hour", { usedPercent: 4 })] }), 80, 100, 1000), "ok");
+  assert.equal(rowGlyph(acct({ windows: [win("five_hour", { usedPercent: 4 }), win("gemini:5h", { usedPercent: 85 })] }), 80, 100, 1000), "warn");
   assert.equal(rowGlyph(acct({ health: "needsLogin" }), 80, 100), "crit");
 });
 

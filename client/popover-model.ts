@@ -7,7 +7,7 @@ import type {
 import type { StrategyPreview } from "../shared/contracts.js";
 import type { Handoff } from "../shared/handoff.js";
 import { activePhases } from "../shared/handoff.js";
-import { accountTone, lastRead, providerLabel, severity, shortWarning, windowPresentation } from "./display.js";
+import { accountTone, lastRead, liveWindows, providerLabel, severity, shortWarning, windowPresentation } from "./display.js";
 import { attentionLine, paidCarriesOn, paidUsageLines, type PaidLine } from "./paid-model.js";
 
 const groupName = (id: string) =>
@@ -73,9 +73,7 @@ export function accountBadge(
   danger: number,
   now = Date.now() / 1000,
 ): { text: string; tone: Tone } | undefined {
-  const live = account.windows.filter(
-    (w) => w.inferred || w.resetsAt === null || w.resetsAt > now,
-  );
+  const live = liveWindows(account, now);
   const worst = Math.max(-1, ...live.map((w) => w.usedPercent ?? -1));
   if (account.health === "needsLogin") return { text: "Needs login", tone: "danger" };
   if (account.health === "quarantined") return { text: "Quarantined", tone: "danger" };
@@ -109,7 +107,7 @@ export function rowGlyph(
   if (!account) return "mute";
   // An observed usage limit is critical (the glyph never downgrades it to a paid-usage warning).
   if (account.limitObservedAt != null) return "crit";
-  let tone = accountTone(account, warning, danger);
+  let tone = accountTone(account, warning, danger, now);
   // An exhausted account that keeps working on paid usage is a warning; blocked health stays critical.
   if (tone === "danger" && !["needsLogin", "quarantined", "deviceBlocked"].includes(account.health) && paidCarriesOn(account, now)) tone = "warning";
   return tone === "normal" ? "ok" : tone === "warning" ? "warn" : tone === "danger" ? "crit" : "mute";

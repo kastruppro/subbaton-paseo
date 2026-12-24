@@ -112,7 +112,7 @@ export function registerHandoff(
   });
   const timer = setInterval(() => {
     // A parked candidate waits for a fresher target reading; no turn ends at the idle boundary to trigger a run.
-    if (recovery.hasPending()) void recovery.run(latest).catch(() => undefined);
+    if (recovery.timerDue()) void recovery.run(latest).catch(() => undefined);
     nudge();
   }, intervalMs);
   timer.unref?.();

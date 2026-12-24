@@ -164,3 +164,23 @@ test("the interval runs recovery: a parked candidate continues once the target s
   assert.deepEqual(h.sends(), [`send:p:${text}`]);
   h.cleanup();
 });
+
+test("only parked candidates: the timer runs the recovery at most once a minute; a finished turn and a new switch run it at once", async () => {
+  const h = await harness({ agents: { p: "idle", q: "idle" }, intervalMs: 10 });
+  let runs = 0;
+  const run = h.host.recovery.run.bind(h.host.recovery);
+  h.host.recovery.run = (port) => (runs++, run(port));
+  await h.externalSwitch(A, "ev5");
+  await h.limited("p"); // parked: the limit came after the switch and nothing shows headroom
+  await h.settle();
+  runs = 0;
+  await sleep(150);
+  assert.equal(runs, 0, "nothing can change within the minute");
+  await h.limited("q");
+  await h.settle();
+  assert.ok(runs >= 1, "a finished turn still runs it");
+  runs = 0;
+  await h.manualSwitch(B);
+  assert.deepEqual(h.sends().sort(), [`send:p:${text}`, `send:q:${text}`], "a new switch continues them at once");
+  h.cleanup();
+});

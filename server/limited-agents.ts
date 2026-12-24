@@ -513,6 +513,7 @@ export class LimitedAgentRecovery {
       // The same switch adopted again keeps its original time, so candidates waiting for the next switch stay waiting.
       if (this.pending?.key === key && this.pending.accountId === current) return;
       this.clearLogged("");
+      this.lastRunAt = -Infinity; // a new switch never waits for the timer's minute
       this.pending = { key, accountId: current, since: Math.min(this.now(), switchedAt ?? Infinity) };
       this.say(`switch adopted key=${shortKey(key)} account=${current} candidates=${this.candidates.size}`);
     });
@@ -520,6 +521,11 @@ export class LimitedAgentRecovery {
 
   hasPending() {
     return this.pending !== null && this.candidates.size > 0;
+  }
+  private lastRunAt = -Infinity;
+  /** For the host's timer: parked candidates only wait for a newer reading (about one a minute), so then once a minute. */
+  timerDue(): boolean {
+    return this.hasPending() && (this.now() - this.lastRunAt >= 60 || [...this.candidates.values()].some((c) => !c.waiting));
   }
 
   /**
@@ -530,6 +536,7 @@ export class LimitedAgentRecovery {
     return this.serial(async () => {
       await this.init();
       if (!port?.send || !this.trusted || !this.pending) return;
+      this.lastRunAt = this.now();
       const pending = this.pending;
       for (const [agentId, candidate] of [...this.candidates]) {
         if (this.pending !== pending) return;

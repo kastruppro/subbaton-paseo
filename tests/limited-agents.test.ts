@@ -950,3 +950,20 @@ test("R4-L2: a candidate parked after its attempt was consumed stays parked when
   await r.recovery.run(port);
   assert.deepEqual(port.sends(), [`send:a:${continuationText}`]);
 });
+
+test("the timer looks at parked candidates once a minute, and at anything else every time", async () => {
+  const r = make(), port = new Fake();
+  port.add("a");
+  await adopt(r);
+  await limit(r, "a"); // after the switch, with no evidence: parked by the next run
+  assert.equal(r.recovery.timerDue(), true, "not looked at yet");
+  await r.recovery.run(port);
+  assert.equal(r.recovery.timerDue(), false);
+  r.clock.t += 59;
+  assert.equal(r.recovery.timerDue(), false);
+  r.clock.t += 1;
+  assert.equal(r.recovery.timerDue(), true);
+  await r.recovery.run(port);
+  await adopt(r, "txn:2");
+  assert.equal(r.recovery.timerDue(), true, "a new switch does not wait for the minute");
+});

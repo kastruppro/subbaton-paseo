@@ -967,3 +967,21 @@ test("the timer looks at parked candidates once a minute, and at anything else e
   await adopt(r, "txn:2");
   assert.equal(r.recovery.timerDue(), true, "a new switch does not wait for the minute");
 });
+
+test("the timer starts no run while one is running, and a long pass does not make the next one due at once", async () => {
+  const usage = { v: null as unknown };
+  const r = make({ usage }), port = new Fake();
+  port.add("a");
+  await adopt(r);
+  await limit(r, "a");
+  let release!: (value: null) => void;
+  usage.v = new Promise<null>((resolve) => (release = resolve));
+  const pass = r.recovery.run(port);
+  r.clock.t += 80;
+  assert.equal(r.recovery.timerDue(), false, "a run is under way");
+  release(null);
+  await pass;
+  assert.equal(r.recovery.timerDue(), false, "the minute counts from the end of the pass");
+  r.clock.t += 60;
+  assert.equal(r.recovery.timerDue(), true);
+});

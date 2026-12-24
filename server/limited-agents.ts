@@ -523,9 +523,13 @@ export class LimitedAgentRecovery {
     return this.pending !== null && this.candidates.size > 0;
   }
   private lastRunAt = -Infinity;
-  /** For the host's timer: parked candidates only wait for a newer reading (about one a minute), so then once a minute. */
+  private queuedRuns = 0;
+  /**
+   * For the host's timer, which never queues behind a run. Parked candidates only wait for a newer reading
+   * (about one a minute), so then once a minute.
+   */
   timerDue(): boolean {
-    return this.hasPending() && (this.now() - this.lastRunAt >= 60 || [...this.candidates.values()].some((c) => !c.waiting));
+    return this.queuedRuns === 0 && this.hasPending() && (this.now() - this.lastRunAt >= 60 || [...this.candidates.values()].some((c) => !c.waiting));
   }
 
   /**
@@ -533,16 +537,17 @@ export class LimitedAgentRecovery {
    * the pending switch stay in memory for the next adopted switch (lost on a plugin restart, by design).
    */
   run(port: AgentPort | null): Promise<void> {
+    this.queuedRuns++;
     return this.serial(async () => {
       await this.init();
       if (!port?.send || !this.trusted || !this.pending) return;
-      this.lastRunAt = this.now();
       const pending = this.pending;
       for (const [agentId, candidate] of [...this.candidates]) {
         if (this.pending !== pending) return;
         await this.attempt(port, pending, agentId, candidate).catch(() => this.say(`attempt aborted agent=${short(agentId)} reason=unexpected error`));
       }
-    });
+      this.lastRunAt = this.now();
+    }).finally(() => void this.queuedRuns--);
   }
 
   private same(pending: Pending, agentId: string, candidate: Candidate) {

@@ -1688,3 +1688,15 @@ test("a request that cannot be saved keeps the reload it would have superseded",
   assert.deepEqual(agents.reloads, ["c1"]);
   assert.equal(cli.switches.length, 0);
 });
+
+// PR-12: a reload-only handoff follows a switch that already happened.
+for (const restartCodexDaemon of [false, true]) {
+  test(`cancelling a waiting Codex reload does not claim nothing changed (daemon restart ${restartCodexDaemon})`, async () => {
+    const { coordinator } = await queuedReload({ restartCodexDaemon });
+    const out = await coordinator.control("codex", "cancel");
+    assert.equal(out.result.outcome, "success");
+    assert.doesNotMatch(out.result.message, /before anything changed/i);
+    assert.match(out.result.message, /login had already changed/);
+    assert.equal(/daemon was not restarted/.test(out.result.message), restartCodexDaemon);
+  });
+}

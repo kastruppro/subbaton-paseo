@@ -162,6 +162,11 @@ const countByStatus = (agents: AgentSnapshot[]) => {
 const closedNote = (provider: string) => (provider === "codex" ? "(closed: not loaded, starts on the new login when opened)" : "(closed: not running)");
 const agentCount = (n: number) => `${n} ${n === 1 ? "agent" : "agents"}`;
 const goneNote = (n: number) => `${n} ${n === 1 ? "agent is" : "agents are"} archived, so there is nothing left to reopen for ${n === 1 ? "it" : "them"}.`;
+/** A Codex handoff without a target follows a switch that already happened. */
+const cancelMessage = (h: Handoff) =>
+  h.provider === "codex" && h.target === null
+    ? `Cancelled. The login had already changed; no agent was reloaded${h.restartDaemon ? " and the daemon was not restarted" : ""}.`
+    : "Cancelled before anything changed.";
 /** Only a wait for a running turn means busy agents; otherwise say what the last wait was about. */
 const expiryMessage = (h: Handoff) => {
   // A reload-only handoff never expires, so a Codex one without a target is a daemon restart after a switch.
@@ -409,7 +414,7 @@ export class HandoffCoordinator {
       }
       if (!h) return { result: refuse("noHandoff", "There is no handoff for this provider."), handoff: null };
       if (action === "cancel") {
-        if (h.phase === "waiting") this.update(h, { phase: "cancelled", code: "cancelled", message: "Cancelled before anything changed." });
+        if (h.phase === "waiting") this.update(h, { phase: "cancelled", code: "cancelled", message: cancelMessage(h) });
         else if (h.phase === "reopening") {
           const closed = h.provider === "agy" && h.affected.some((id) => !h.reopened.includes(id));
           this.update(h, {

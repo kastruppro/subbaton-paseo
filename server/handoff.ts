@@ -158,6 +158,10 @@ const closedNote = (provider: string) => (provider === "codex" ? "(closed: not l
 const MANUAL_RESUME_NOTE = " A stopped session had no saved conversation ID (no saved conversation), so that agent may start without its thread.";
 /** A Codex handoff that already switched and only waits to reload running agents one by one may be taken over by a newer switch. */
 const supersedable = (h: Handoff | null) => !!h && h.provider === "codex" && h.phase === "reopening";
+/** A Codex handoff that only reloads after a switch that already happened: it has no waiting deadline. */
+const reloadOnly = (h: Handoff) => h.provider === "codex" && h.target === null && !h.restartDaemon;
+/** Such a handoff still waiting for the agent API; a newer switch in the event log must still be seen. */
+const waitingReload = (h: Handoff | null) => !!h && h.phase === "waiting" && reloadOnly(h);
 const busyStatus = (a: AgentSnapshot) => a.activeTurn || a.status === "running" || a.status === "initializing";
 const terminal = (h: Handoff | null) => !h || !(activePhases as readonly string[]).includes(h.phase);
 /** A failed or uncertain agy handoff that is the only record of agents left stopped: nothing may replace it. */
@@ -504,7 +508,7 @@ export class HandoffCoordinator {
   }
   private async pollEvents() {
     const open = this.state.handoffs.codex;
-    if (this.now() - this.lastEventPoll < 60 || (!terminal(open) && !supersedable(open))) return;
+    if (this.now() - this.lastEventPoll < 60 || (!terminal(open) && !supersedable(open) && !waitingReload(open))) return;
     const settings = await this.settings();
     if (!settings.reloadCodexAfterAutomaticSwitch && !settings.restartCodexDaemon && !settings.resumeLimitedCodexAgents) return;
     this.lastEventPoll = this.now();
@@ -536,6 +540,8 @@ export class HandoffCoordinator {
         if (this.state.handoffs.codex && !terminal(this.state.handoffs.codex)) return;
       }
     }
+    // Without a newer switch a waiting reload is never replaced: the replacement could expire.
+    if (waitingReload(this.state.handoffs.codex)) return;
     // A restart the CLI still marks as pending (for example one missed while Paseo was closed).
     // A failed attempt is not retried for 15 minutes, so a broken daemon is not restarted every minute.
     if (!settings.restartCodexDaemon || this.now() - this.lastDaemonAttempt < 900) return;
@@ -590,7 +596,7 @@ export class HandoffCoordinator {
   }
 
   private async step(h: Handoff, agents: AgentPort | null) {
-    if (h.phase === "waiting" && this.now() > h.deadline) {
+    if (h.phase === "waiting" && !reloadOnly(h) && this.now() > h.deadline) {
       this.update(h, {
         phase: "expired",
         code: "idleTimeout",

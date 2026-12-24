@@ -1279,3 +1279,54 @@ test("agy: after a failed handoff is dismissed, automatic switching starts again
   await coordinator.tick(agents);
   assert.equal(cli.autoRuns.length, 2);
 });
+
+// Audit 2026-12-24 finding 7: the switch already happened, so a reload-only Codex handoff has no waiting deadline.
+const queuedReload = async (settings: Partial<HandoffSettings> = {}) => {
+  const ctx = setup(settings);
+  ctx.agents.agents = [agent("c1", "codex")];
+  ctx.cli.events_ = [{ at: 2000, transaction: "T1", target, provider: "codex", kind: "automaticSwitch" }];
+  await ctx.coordinator.tick(null);
+  return ctx;
+};
+test("codex reload-only: waits past the idle window for the agent API, then reloads", async () => {
+  const { agents, coordinator, advance } = await queuedReload();
+  advance(3600);
+  await coordinator.tick(null);
+  assert.equal(coordinator.status().handoffs.codex?.phase, "waiting");
+  await coordinator.tick(agents);
+  assert.deepEqual(agents.reloads, ["c1"]);
+  assert.equal(coordinator.status().handoffs.codex?.phase, "done");
+});
+test("codex reload-only: a waiting handoff saved on disk has no deadline either", async () => {
+  const saved = persisted("waiting", { provider: "codex", target: null, targetAlias: null, trigger: "automaticSwitch", deadline: 999, affected: [], switchKey: "txn:T1" });
+  const { agents, coordinator } = setup({}, { ...saved, handoffs: { codex: saved.handoffs.agy, agy: null } });
+  agents.agents = [agent("c1", "codex")];
+  await coordinator.tick(agents);
+  assert.deepEqual(agents.reloads, ["c1"]);
+});
+test("codex reload-only: a newer switch supersedes one that still waits for the agent API", async () => {
+  const { cli, agents, coordinator, advance } = await queuedReload();
+  cli.events_.push({ at: 3000, transaction: "T2", target, provider: "codex", kind: "automaticSwitch" });
+  advance(3600);
+  await coordinator.tick(null);
+  assert.equal(coordinator.status().handoffs.codex?.switchKey, "txn:T2");
+  await coordinator.tick(agents);
+  assert.deepEqual(agents.reloads, ["c1"]);
+});
+test("codex reload-only: a pending daemon restart without a new switch does not replace a waiting one", async () => {
+  const saved = persisted("waiting", { provider: "codex", target: null, targetAlias: null, trigger: "automaticSwitch", affected: [], switchKey: "txn:T1" });
+  const { cli, coordinator } = setup({ restartCodexDaemon: true }, { ...saved, handoffs: { codex: saved.handoffs.agy, agy: null } });
+  cli.daemonPending = true;
+  await coordinator.tick(null);
+  assert.equal(coordinator.status().handoffs.codex?.switchKey, "txn:T1");
+});
+test("codex handoffs that switch or restart the daemon keep their waiting deadline", async () => {
+  const restart = await queuedReload({ restartCodexDaemon: true });
+  const manual = setup();
+  await manual.coordinator.request("codex", target);
+  for (const ctx of [restart, manual]) {
+    ctx.advance(3600);
+    await ctx.coordinator.tick(null);
+    assert.equal(ctx.coordinator.status().handoffs.codex?.phase, "expired");
+  }
+});

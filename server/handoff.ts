@@ -201,6 +201,8 @@ export class HandoffCoordinator {
   private noSwitch = new Map<string, boolean>();
   private lastEventPoll = -Infinity;
   private lastAgyPlan = -Infinity;
+  /** When each ended handoff's agents were last checked for archiving (memory only, so a restart looks at once). */
+  private lastGoneLook = new Map<string, number>();
   private agyRetryAt = -Infinity;
   /** No renewal-only agy run before this time (Unix seconds); set after a stoppedNoSwitch. */
   private agyRenewHoldUntil = -Infinity;
@@ -425,6 +427,7 @@ export class HandoffCoordinator {
         if (!["uncertain", "failed"].includes(h.phase) || pending.length === 0)
           return { result: refuse("nothingToReopen", "No closed agents are waiting to be reopened."), handoff: h };
         // Explicit owner decision after inspecting the login on the Mac.
+        this.lastGoneLook.delete(h.id); // when it ends again, look right away
         this.update(h, { phase: "reopening", failedReopen: [], failedSince: undefined, deadline: this.now() + (await this.settings()).idleWaitMinutes * 60, code: "reopenRequested", message: "Reopening the closed agents as requested." });
       } else {
         if (!terminal(h)) return { result: refuse("active", "A running handoff cannot be dismissed; cancel it while it waits."), handoff: h };
@@ -495,8 +498,9 @@ export class HandoffCoordinator {
   private retryReopen(h: Handoff | null) {
     if (!h || !reloadRetryable(h) || !this.agyStillClosed(h)) return;
     h.failedSince ??= h.updatedAt;
-    if (this.now() - h.updatedAt >= AGY_REOPEN_RETRY_SECONDS)
-      this.update(h, { phase: "reopening", failedReopen: [], code: "reopenRetry", message: "Trying again to reopen the agents that were not reopened." });
+    if (this.now() - h.updatedAt < AGY_REOPEN_RETRY_SECONDS) return;
+    this.lastGoneLook.delete(h.id);
+    this.update(h, { phase: "reopening", failedReopen: [], code: "reopenRetry", message: "Trying again to reopen the agents that were not reopened." });
   }
   /** Unknown (also a deleted agent, or a failed read) is not archived. */
   private async archived(agents: AgentPort, id: string): Promise<boolean> {
@@ -513,9 +517,11 @@ export class HandoffCoordinator {
     const h = this.state.handoffs[provider];
     if (!h || (h.phase !== "failed" && h.phase !== "uncertain")) return;
     const pending = h.affected.filter((id) => !h.reopened.includes(id));
-    if (pending.length === 0) return;
-    const gone: string[] = [];
-    for (const id of pending) if (await this.archived(agents, id)) gone.push(id);
+    if (pending.length === 0 || this.now() - (this.lastGoneLook.get(h.id) ?? -Infinity) < 60) return;
+    this.lastGoneLook.set(h.id, this.now());
+    // All at once: one pass costs at most one timeout, so the other steps and the owner are not kept waiting.
+    const archived = await Promise.all(pending.map((id) => this.archived(agents, id)));
+    const gone = pending.filter((_, i) => archived[i]);
     if (gone.length === 0) return;
     this.forget(h, gone);
     this.say(`agents archived provider=${provider} count=${gone.length}, nothing to reopen for them key=${shortKey(h.switchKey ?? h.id)}`);

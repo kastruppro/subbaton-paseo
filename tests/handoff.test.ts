@@ -1723,3 +1723,44 @@ test("a status poll during a running write does not start a second write", async
   assert.ok(polled);
   assert.equal(overlapping, 0);
 });
+
+// PR-13: the archive check must not take over the tick.
+const ids = Array.from({ length: 12 }, (_, i) => `a${i}`);
+const watched = () => {
+  const ctx = setup({}, persisted("failed", { code: "stopFailed", affected: ids }));
+  ctx.agents.agents = ids.map((id) => agent(id, "antigravity"));
+  const reads = { total: 0, open: 0, most: 0 };
+  ctx.agents.isArchived = async () => {
+    reads.total++;
+    reads.most = Math.max(reads.most, ++reads.open);
+    await new Promise((r) => setTimeout(r, 1));
+    reads.open--;
+    return false;
+  };
+  return { ...ctx, reads };
+};
+test("agy: the stopped agents are checked for archiving at the same time, at most once a minute", async () => {
+  const { coordinator, agents, reads, advance } = watched();
+  await coordinator.tick(agents);
+  assert.equal(reads.total, 12, "the first tick after a restart looks at once");
+  assert.equal(reads.most, 12);
+  for (let i = 0; i < 11; i++) {
+    advance(5);
+    await coordinator.tick(agents);
+  }
+  assert.equal(reads.total, 12, "not again within the minute");
+  advance(5);
+  await coordinator.tick(agents);
+  assert.equal(reads.total, 24);
+});
+test("agy: a handoff that ends again is checked right away", async () => {
+  const { coordinator, agents, reads } = watched();
+  await coordinator.tick(agents);
+  agents.failReload.add("a0");
+  await coordinator.control("agy", "reopen");
+  await coordinator.tick(agents);
+  assert.equal(coordinator.status().handoffs.agy?.code, "reopenFailed");
+  const before = reads.total;
+  await coordinator.tick(agents);
+  assert.equal(reads.total, before + 1);
+});

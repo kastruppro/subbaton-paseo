@@ -44,6 +44,8 @@ export const handoffSchema = z.object({
   affected: z.array(id).max(256).default([]),
   reopened: z.array(id).max(256).default([]),
   failedReopen: z.array(id).max(256).default([]),
+  /** Affected agents found gone or archived; they are removed from `affected`, so there is nothing to reopen for them. */
+  gone: z.number().int().min(0).optional(),
   daemonOutcome: z.string().max(64).nullable().default(null),
   /** Switch identity (`txn:<id>` or `event:<id>`) of the verified switch this handoff follows, when known. */
   switchKey: z.string().max(600).nullable().default(null),

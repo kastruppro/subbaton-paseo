@@ -185,6 +185,7 @@ test("only parked candidates: the timer runs the recovery at most once a minute;
   assert.equal(runs, 0, "nothing can change within the minute");
   await h.limited("q");
   assert.ok(runs >= 1, "a finished turn still runs it");
+  await h.settle(); // a switch in the same millisecond as the limit counts as before it, and parks the agent
   await h.manualSwitch(B);
   await until(() => h.sends().length === 2); // far sooner than the minute
   assert.deepEqual(h.sends().sort(), [`send:p:${text}`, `send:q:${text}`]);

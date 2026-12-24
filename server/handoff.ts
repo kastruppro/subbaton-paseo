@@ -157,6 +157,14 @@ const countByStatus = (agents: AgentSnapshot[]) => {
 const closedNote = (provider: string) => (provider === "codex" ? "(closed: not loaded, starts on the new login when opened)" : "(closed: not running)");
 const agentCount = (n: number) => `${n} ${n === 1 ? "agent" : "agents"}`;
 const goneNote = (n: number) => `${n} no longer ${n === 1 ? "exists" : "exist"} (archived or removed), so there is nothing left to reopen for ${n === 1 ? "it" : "them"}.`;
+/** Only a wait for a running turn means busy agents; otherwise say what the last wait was about. */
+const expiryMessage = (h: Handoff) => {
+  // A reload-only handoff never expires, so a Codex one without a target is a daemon restart after a switch.
+  const nothing = h.provider === "codex" && h.target === null ? "No agent was reloaded and the daemon was not restarted." : "Nothing was switched or reopened.";
+  if (h.code === "turnRunning") return `Agents stayed busy until the wait ended. ${nothing}`;
+  const reason = h.code === "queued" || h.code === "daemonPending" ? "" : ` Last reason for waiting: ${h.message}`;
+  return `The wait ended. ${nothing}${reason}`.slice(0, 512);
+};
 const MANUAL_RESUME_NOTE = " A stopped session had no saved conversation ID (no saved conversation), so that agent may start without its thread.";
 /** A Codex handoff that already switched and only waits to reload running agents one by one may be taken over by a newer switch. */
 const supersedable = (h: Handoff | null) => !!h && h.provider === "codex" && h.phase === "reopening";
@@ -620,7 +628,7 @@ export class HandoffCoordinator {
       this.update(h, {
         phase: "expired",
         code: "idleTimeout",
-        message: "Agents stayed busy until the wait ended. Nothing was switched or reopened.",
+        message: expiryMessage(h),
       });
       return;
     }
@@ -790,7 +798,7 @@ export class HandoffCoordinator {
     if (out.retryAt !== undefined) this.agyRetryAt = out.retryAt;
     switch (out.kind) {
       case "busy":
-        this.update(h, { phase: "waiting", affected: [], code: "busy", message: "Another SubBaton action is running; retrying." });
+        this.update(h, { phase: "waiting", affected: [], code: out.code, message: out.message });
         return;
       case "notAllowed":
         // An agy session outside Paseo appeared after the check; the CLI stopped and switched nothing.

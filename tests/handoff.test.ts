@@ -1404,3 +1404,53 @@ test("agy: a failing agent list keeps the stopped agents on record", async () =>
   await coordinator.tick(agents);
   assert.deepEqual(coordinator.status().handoffs.agy?.affected, ["a1", "a2"]);
 });
+
+test("a busy outcome shows the CLI side's own code and message", async () => {
+  const { cli, agents, coordinator } = setup();
+  agents.agents = [agent("c1", "codex")];
+  cli.outcome = { kind: "busy", code: "statusUnreadable", message: "Status is unreadable; retrying." };
+  await coordinator.request("codex", target);
+  await coordinator.tick(agents);
+  const h = coordinator.status().handoffs.codex!;
+  assert.equal(h.phase, "waiting");
+  assert.equal(h.code, "statusUnreadable");
+  assert.equal(h.message, "Status is unreadable; retrying.");
+});
+test("expiry after waiting for something else than a turn says what it waited for, not that agents were busy", async () => {
+  const { cli, agents, coordinator, advance } = setup();
+  agents.agents = [agent("c1", "codex")];
+  cli.outcome = { kind: "busy", code: "statusUnreadable", message: "Status is unreadable; retrying." };
+  await coordinator.request("codex", target);
+  await coordinator.tick(agents);
+  advance(3600);
+  await coordinator.tick(agents);
+  const h = coordinator.status().handoffs.codex!;
+  assert.equal(h.phase, "expired");
+  assert.doesNotMatch(h.message, /busy/);
+  assert.match(h.message, /Nothing was switched or reopened.*Status is unreadable/);
+});
+test("expiry says agents stayed busy only after waiting for a running turn", async () => {
+  const busy = setup();
+  busy.agents.agents = [agent("a1", "antigravity", "running", true)];
+  await busy.coordinator.request("agy", target);
+  await busy.coordinator.tick(busy.agents);
+  busy.advance(3600);
+  await busy.coordinator.tick(busy.agents);
+  assert.match(busy.coordinator.status().handoffs.agy!.message, /Agents stayed busy/);
+  const never = setup();
+  await never.coordinator.request("agy", target);
+  never.advance(3600);
+  await never.coordinator.tick(null);
+  assert.doesNotMatch(never.coordinator.status().handoffs.agy!.message, /busy|idle/);
+});
+test("an expired daemon restart does not claim that nothing was switched", async () => {
+  const { cli, coordinator, advance } = setup({ restartCodexDaemon: true });
+  cli.events_ = [{ at: 2000, transaction: "T1", target, provider: "codex", kind: "automaticSwitch" }];
+  await coordinator.tick(null);
+  advance(3600);
+  await coordinator.tick(null);
+  const h = coordinator.status().handoffs.codex!;
+  assert.equal(h.phase, "expired");
+  assert.doesNotMatch(h.message, /Nothing was switched/);
+  assert.match(h.message, /daemon was not restarted/);
+});

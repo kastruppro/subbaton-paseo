@@ -102,3 +102,12 @@ test("the limited-agent hint says continuation needs no daemon restart", () => {
   assert.ok(text.includes("After a verified Codex switch, agents whose latest turn hit a usage limit are reloaded and get one message to continue the previous task. No daemon restart is needed."));
   assert.ok(!text.includes("nothing is continued"));
 });
+
+test("only a flapping pause says it resumes by itself", async () => {
+  const note = "It resumes by itself within an hour.";
+  assert.ok(decode(html).includes(note));
+  const raw = claude() as unknown as { auto: { pauseReason: string } };
+  raw.auto.pauseReason = "uncertain";
+  const other = decode((await loadRenderer())(normalizeDocument(settingsDocument(raw))));
+  assert.ok(other.includes("Reason: uncertain") && !other.includes(note));
+});

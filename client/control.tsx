@@ -823,7 +823,7 @@ export function ControlScreen(props: PluginSurfaceProps) {
         <SettingsCard>
           <SettingsAction
             label="Automatic switching paused"
-            hint={`Reason: ${humanize(section.auto.pauseReason ?? "unknown")}${section.auto.pausedAt ? `, ${relativeAge(section.auto.pausedAt)}` : ""}.`}
+            hint={`Reason: ${humanize(section.auto.pauseReason ?? "unknown")}${section.auto.pausedAt ? `, ${relativeAge(section.auto.pausedAt)}` : ""}.${section.auto.pauseReason === "flapping" ? " It resumes by itself within an hour." : ""}`}
             actionLabel="Resume"
             disabled={busy || !section.actions.includes("resumeAuto") || !section.auto.pauseId || changes.length > 0}
             onPress={() =>

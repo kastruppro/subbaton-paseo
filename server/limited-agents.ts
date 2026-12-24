@@ -498,25 +498,35 @@ export class LimitedAgentRecovery {
    * it, on the new login, is never recovered. A newer adoption supersedes a pending one.
    */
   adopt(key: string, expectedAccount: string, switchedAt: number | null = null): Promise<void> {
-    return this.serial(async () => {
-      await this.init();
-      const current = await this.currentAccount().catch(() => null);
-      // An unknown switch target fails closed: the attempt is never bound to whatever login is current later.
-      const refuse = (reason: string) => {
-        this.pending = null;
-        this.say(`adoption refused key=${shortKey(key)} reason=${reason}`);
-      };
-      if (!this.trusted) return refuse("state untrusted");
-      if (!expectedAccount || typeof expectedAccount !== "string") return refuse("switch target unknown");
-      if (!current) return refuse("active login unknown");
-      if (expectedAccount !== current) return refuse(`target ${expectedAccount} is not the active login ${current}`);
-      // The same switch adopted again keeps its original time, so candidates waiting for the next switch stay waiting.
-      if (this.pending?.key === key && this.pending.accountId === current) return;
-      this.clearLogged("");
-      this.lastRunAt = -Infinity; // a new switch never waits for the timer's minute
-      this.pending = { key, accountId: current, since: Math.min(this.now(), switchedAt ?? Infinity) };
-      this.say(`switch adopted key=${shortKey(key)} account=${current} candidates=${this.candidates.size}`);
-    });
+    return this.serial(() => this.confirm(key, expectedAccount, switchedAt));
+  }
+  /** A verified switch whose target could not be confirmed active (unreadable status); run() tries it again. */
+  private unconfirmed: { key: string; account: string; switchedAt: number } | null = null;
+  private async confirm(key: string, expectedAccount: string, switchedAt: number | null): Promise<void> {
+    await this.init();
+    this.unconfirmed = null; // a newer switch replaces a kept one
+    const current = await this.currentAccount().catch(() => null);
+    // An unknown switch target fails closed: the attempt is never bound to whatever login is current later.
+    const refuse = (reason: string) => {
+      this.pending = null;
+      this.say(`adoption refused key=${shortKey(key)} reason=${reason}`);
+    };
+    if (!this.trusted) return refuse("state untrusted");
+    if (!expectedAccount || typeof expectedAccount !== "string") return refuse("switch target unknown");
+    if (!current) {
+      // An unreadable status says nothing about the switch: dropping it would leave the parked agents waiting.
+      this.pending = null;
+      this.unconfirmed = { key, account: expectedAccount, switchedAt: switchedAt ?? this.now() };
+      this.lastRunAt = this.now();
+      return this.logOnce("", `unconfirmed|${key}`, `adoption waits key=${shortKey(key)} reason=active login unknown`);
+    }
+    if (expectedAccount !== current) return refuse(`target ${expectedAccount} is not the active login ${current}`);
+    // The same switch adopted again keeps its original time, so candidates waiting for the next switch stay waiting.
+    if (this.pending?.key === key && this.pending.accountId === current) return;
+    this.clearLogged("");
+    this.lastRunAt = -Infinity; // a new switch never waits for the timer's minute
+    this.pending = { key, accountId: current, since: Math.min(this.now(), switchedAt ?? Infinity) };
+    this.say(`switch adopted key=${shortKey(key)} account=${current} candidates=${this.candidates.size}`);
   }
 
   hasPending() {
@@ -529,7 +539,10 @@ export class LimitedAgentRecovery {
    * (about one a minute), so then once a minute.
    */
   timerDue(): boolean {
-    return this.queuedRuns === 0 && this.hasPending() && (this.now() - this.lastRunAt >= 60 || [...this.candidates.values()].some((c) => !c.waiting));
+    const aMinute = this.now() - this.lastRunAt >= 60;
+    if (this.queuedRuns > 0) return false;
+    if (this.unconfirmed) return aMinute;
+    return this.hasPending() && (aMinute || [...this.candidates.values()].some((c) => !c.waiting));
   }
 
   /**
@@ -540,6 +553,8 @@ export class LimitedAgentRecovery {
     this.queuedRuns++;
     return this.serial(async () => {
       await this.init();
+      const kept = this.unconfirmed;
+      if (kept) await this.confirm(kept.key, kept.account, kept.switchedAt);
       if (!port?.send || !this.trusted || !this.pending) return;
       const pending = this.pending;
       for (const [agentId, candidate] of [...this.candidates]) {

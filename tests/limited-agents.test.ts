@@ -985,3 +985,37 @@ test("the timer starts no run while one is running, and a long pass does not mak
   r.clock.t += 60;
   assert.equal(r.recovery.timerDue(), true);
 });
+
+test("an unreadable status at adoption keeps the switch until the target is confirmed active", async () => {
+  const r = make({ account: { v: null } }), port = new Fake();
+  port.add("a");
+  port.add("b");
+  await limit(r, "a");
+  r.clock.t += 1;
+  await r.recovery.adopt("txn:1", "acct-A");
+  await limit(r, "b"); // after the switch: keeps the switch time it had
+  await r.recovery.run(port);
+  assert.deepEqual(port.calls, []);
+  assert.equal(r.recovery.timerDue(), false, "not every 5 seconds");
+  r.clock.t += 60;
+  assert.equal(r.recovery.timerDue(), true);
+  r.account.v = "acct-A";
+  await r.recovery.run(port);
+  assert.deepEqual(port.calls, ["reload:a", `send:a:${continuationText}`]);
+});
+
+test("a kept switch is dropped on a real mismatch and replaced by a newer switch", async () => {
+  for (const next of ["mismatch", "newer switch"]) {
+    const r = make({ account: { v: null } }), port = new Fake();
+    port.add("a");
+    await limit(r, "a");
+    await r.recovery.adopt("txn:1", "acct-A");
+    r.account.v = "acct-B";
+    if (next === "newer switch") await r.recovery.adopt("txn:2", "acct-B");
+    else await r.recovery.run(port);
+    r.account.v = "acct-A";
+    await r.recovery.run(port);
+    assert.deepEqual(port.calls, [], next);
+    assert.ok(!r.logs.some((l) => l.includes("switch adopted key=txn:1")), next);
+  }
+});

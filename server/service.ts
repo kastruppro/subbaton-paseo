@@ -182,7 +182,7 @@ export class SubBatonService {
     } catch (error) {
       return {
         error: failure(
-          "configuration",
+          error instanceof BinaryTrustError && error.reason === "busy" ? "busy" : "configuration",
           error instanceof BinaryTrustError
             ? error.message
             : "SubBaton binary configuration or trust verification failed. Check its owner, permissions and signature.",
@@ -1022,7 +1022,7 @@ export class SubBatonService {
     this.mutating = true;
     try {
       const response = await this.call(["codex", "daemon", "restart", "--if-pending"], 60000, true);
-      if (response.error) return response.error.outcome === "uncertain" ? "unknown" : "failed";
+      if (response.error) return response.error.outcome === "uncertain" ? "unknown" : response.error.code === "busy" ? "busy" : "failed";
       const outcome = (response.result as { daemonOutcome?: unknown; outcome?: unknown });
       const value = typeof outcome.daemonOutcome === "string" ? outcome.daemonOutcome : outcome.outcome;
       return ["restarted", "failed", "pending", "notPending"].includes(String(value)) ? String(value) : "unknown";

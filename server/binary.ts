@@ -20,11 +20,13 @@ export interface BinarySystem {
     kind: "file" | "directory" | "other";
     executable: boolean;
   }>;
-  verify(path: string): Promise<boolean>;
+  /** null: codesign gave no answer (timed out, was killed or did not start). */
+  verify(path: string): Promise<boolean | null>;
 }
 export class BinaryTrustError extends Error {
   constructor(
-    readonly reason: "missing" | "permissions" | "signature" | "path",
+    /** busy: the signature check gave no answer; the binary is not run, and the caller may try again. */
+    readonly reason: "missing" | "permissions" | "signature" | "path" | "busy",
   ) {
     super(
       {
@@ -35,6 +37,7 @@ export class BinaryTrustError extends Error {
         signature:
           "SubBaton needs a valid Developer ID signature for team 5W98EXLE44 and identifier dk.kastruppro.subbaton.",
         path: "Choose an absolute signed binary path. PATH lookup requires explicit opt-in.",
+        busy: "SubBaton is busy; retry later.",
       }[reason],
     );
   }
@@ -42,19 +45,16 @@ export class BinaryTrustError extends Error {
 export async function verifySignature(
   path: string,
   runner: CliExecutor = nativeCLI,
-): Promise<boolean> {
+): Promise<boolean | null> {
   try {
-    return (
-      (
-        await runner.run(
-          "/usr/bin/codesign",
-          ["--verify", "--strict", "-R", codeRequirement, path],
-          5000,
-        )
-      ).code === 0
+    const { code } = await runner.run(
+      "/usr/bin/codesign",
+      ["--verify", "--strict", "-R", codeRequirement, path],
+      5000,
     );
+    return code < 0 ? null : code === 0;
   } catch {
-    return false;
+    return null;
   }
 }
 const nativeSystem: BinarySystem = {
@@ -159,7 +159,8 @@ export async function resolveBinary(
     if (error instanceof BinaryTrustError) throw error;
     throw new BinaryTrustError("permissions");
   }
-  if (!(await system.verify(canonical)))
-    throw new BinaryTrustError("signature");
+  const signed = await system.verify(canonical);
+  if (signed !== true)
+    throw new BinaryTrustError(signed === null ? "busy" : "signature");
   return canonical;
 }

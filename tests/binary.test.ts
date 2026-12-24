@@ -7,6 +7,8 @@ import {
   codeRequirement,
   type BinarySystem,
 } from "../server/binary.js";
+import { SubBatonService } from "../server/service.js";
+import { status } from "./fixtures.js";
 const root = {
   uid: 0,
   mode: 0o755,
@@ -190,4 +192,45 @@ test("host v2 migrates exactly the saved old default and preserves custom settin
   assert.deepEqual(migrated, { ...saved, binaryPath: hostSettings.schema.parse({}).binaryPath });
   const custom = { ...saved, binaryPath: "/custom/subbaton" };
   assert.deepEqual(await hostSettings.migrate!(custom, 1), custom);
+});
+
+test("a signature check with no answer is not a wrong signature, and still refuses the binary", async () => {
+  const answer = (code: number) => verifySignature("/safe/subbaton", { run: async () => ({ code, stdout: "" }) });
+  assert.equal(await answer(1), false);
+  assert.equal(await answer(3), false);
+  assert.equal(await answer(-2), null, "timed out or killed");
+  assert.equal(await answer(-1), null, "did not start");
+  assert.equal(await verifySignature("/safe/subbaton", { run: async () => Promise.reject(new Error("x")) }), null);
+  const f = fixture();
+  f.system.verify = async () => null;
+  await assert.rejects(resolveBinary("/safe/subbaton", false, f.system), { reason: "busy" });
+  f.system.verify = async () => false;
+  await assert.rejects(resolveBinary("/safe/subbaton", false, f.system), { reason: "signature" });
+});
+test("no answer from the signature check runs no CLI and is retried like any other busy", async () => {
+  const f = fixture();
+  const argvs: string[][] = [];
+  const service = new SubBatonService(
+    {
+      async run(_binary, argv) {
+        argvs.push(argv);
+        return { code: 0, stdout: JSON.stringify({ schemaVersion: 1, ok: true, result: { ...status, providers: [{ ...status.providers[0], provider: "codex" }] } }) };
+      },
+    },
+    () => resolveBinary("/safe/subbaton", false, f.system),
+  );
+  assert.equal((await service.status()).ok, true);
+  const target = status.providers[0]!.accounts[0]!.id;
+  argvs.length = 0;
+  f.system.verify = async () => null;
+  assert.equal((await service.handoffSwitch("codex", target, {})).kind, "busy");
+  assert.equal((await service.agyAutoRunOnce([11])).kind, "busy");
+  assert.equal((await service.codexAutoRunOnceObserved(target)).reason, "busy");
+  assert.equal(await service.codexDaemonRestart(), "busy");
+  assert.equal(await service.activeAccount("codex"), null);
+  assert.deepEqual(argvs, []);
+  f.badSignature();
+  f.system.verify = async () => false;
+  assert.equal((await service.handoffSwitch("codex", target, {})).kind, "refused");
+  assert.deepEqual(argvs, []);
 });

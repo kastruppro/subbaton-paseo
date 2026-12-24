@@ -162,7 +162,7 @@ export class LimitedAgentRecovery {
     /** The saved account with its windows and paid usage (the CLI's status --json); null when unreadable. Omitted: no check. */
     private accountUsage?: (accountId: string) => Promise<Account | null>,
     /** Shared with the handoff: one reload per agent per switch. */
-    private ledger: ReloadLedger = new ReloadLedger(),
+    private ledger: ReloadLedger = new ReloadLedger(now),
     /** Optional: re-read the active account and evaluate automatic switching right after a Codex limit. */
     private recheck?: LimitRecheck,
     /** Bound of each recheck CLI step; the same as the CLI call itself (a Codex read can take a while). */
@@ -666,10 +666,10 @@ export class LimitedAgentRecovery {
       if (!this.ledger.claim(pending.key, agentId)) return;
       this.say(`reload started agent=${who}`);
       try {
-        await withTimeout(port.reload(agentId), this.timeoutMs);
-        this.ledger.finish(pending.key, agentId, true);
+        const request = port.reload(agentId);
+        this.ledger.track(pending.key, agentId, request);
+        await withTimeout(request, this.timeoutMs);
       } catch {
-        this.ledger.finish(pending.key, agentId, false);
         this.candidates.get(agentId) === candidate && this.candidates.delete(agentId);
         return void this.say(`reload failed agent=${who}, attempt consumed, no message`);
       }

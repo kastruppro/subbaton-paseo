@@ -215,7 +215,7 @@ export class HandoffCoordinator {
   agentApiSeen = false;
   /** Called once per verified Codex switch with a known identity (account = switch target, when known). */
   /** Shared with the limited-agent recovery: one reload per Codex agent per adopted switch. */
-  ledger = new ReloadLedger();
+  ledger = new ReloadLedger(() => this.now());
   onCodexAdopted: ((switchKey: string, account: string, switchedAt: number | null) => void) | null = null;
   private paseoAnchor: number | null;
   private listTimeoutMs: number;
@@ -486,7 +486,8 @@ export class HandoffCoordinator {
     if (!port) return null;
     return {
       list: () => withTimeout(port.list(), this.listTimeoutMs),
-      reload: (id) => withTimeout(port.reload(id), this.reloadTimeoutMs),
+      // Bounded where it is called: the ledger follows the request itself, past the timeout.
+      reload: (id) => port.reload(id),
       isArchived: async (id) => (port.isArchived ? withTimeout(port.isArchived(id), this.listTimeoutMs) : false),
     };
   }
@@ -991,18 +992,20 @@ export class HandoffCoordinator {
           continue;
         }
         h.reopened.push(id);
-        stat.byRecovery++;
-        this.say(`reload skipped agent=${shortId(id)} reason=already reloaded for this switch by the limited-agent recovery key=${logKey}`);
+        // Our own reload can succeed after we stopped waiting for it.
+        const own = this.failedBefore.has(`${h.id}|${id}`);
+        if (!own) stat.byRecovery++;
+        this.say(`reload skipped agent=${shortId(id)} reason=${own ? "the earlier reload finished after all" : "already reloaded for this switch by the limited-agent recovery"} key=${logKey}`);
         continue;
       }
       this.say(`reload started agent=${shortId(id)} status=${snap.status} key=${logKey}`);
       try {
-        await agents.reload(id);
-        if (key !== null) this.ledger.finish(key, id, true);
+        const request = agents.reload(id);
+        if (key !== null) this.ledger.track(key, id, request);
+        await withTimeout(request, this.reloadTimeoutMs);
         h.reopened.push(id);
         this.say(`reload finished agent=${shortId(id)} key=${logKey}`);
       } catch {
-        if (key !== null) this.ledger.finish(key, id, false);
         this.reloadFailed(h, id);
         this.say(`reload failed agent=${shortId(id)} key=${logKey}`);
       }

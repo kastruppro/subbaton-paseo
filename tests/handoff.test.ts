@@ -10,6 +10,7 @@ import {
   type SwitchOptions,
   type SwitchOutcome,
 } from "../server/handoff.js";
+import { LimitedAgentRecovery } from "../server/limited-agents.js";
 import type { HandoffSettings, HandoffState } from "../shared/handoff.js";
 
 const target = "22222222-2222-4222-8222-222222222222";
@@ -1285,6 +1286,68 @@ test("codex daemon: a pending check that stays busy ends at the handoff's idle w
   advance(1801);
   await coordinator.tick(agents);
   assert.equal(coordinator.status().handoffs.codex?.phase, "expired");
+});
+// A local timeout ends the waiting, not the request: the claim follows what really happens to it.
+const slowReloads = (t: { after(fn: () => void): void }) => {
+  const alive = setInterval(() => {}, 1000); // the timeouts under test do not keep the process running
+  t.after(() => clearInterval(alive));
+  const ctx = setup({}, null, false, { reloadTimeoutMs: 20 });
+  ctx.agents.agents = [agent("c1", "codex")];
+  const sent: { succeed(): void; fail(): void }[] = [];
+  ctx.agents.reload = () => new Promise<void>((resolve, reject) => void sent.push({ succeed: resolve, fail: () => reject(new Error("late")) }));
+  const tick = async () => {
+    await ctx.coordinator.tick(ctx.agents);
+    return ctx.coordinator.status().handoffs.codex!;
+  };
+  return { ...ctx, sent, tick };
+};
+/** The recovery sends the reload, gives up waiting, and only then does the handoff meet the agent. */
+const recoveryTimedOut = async (t: { after(fn: () => void): void }) => {
+  let clock = 1000; // the limit ends before the switch is adopted
+  const ctx = slowReloads(t);
+  const recovery = new LimitedAgentRecovery({ load: async () => null, save: async () => {} }, async () => true, async () => "acct", () => clock++, 20, () => {}, undefined, ctx.coordinator.ledger);
+  const limited = { id: "c1", provider: "codex" };
+  await recovery.turnBefore(limited, "t1");
+  await recovery.turnAfter(limited, "t1", { kind: "failed", error: { message: "You've hit your usage limit." } });
+  await recovery.adopt("h1", "acct");
+  await recovery.run({ list: () => ctx.agents.list(), reload: (id) => ctx.agents.reload(id), send: async () => {} });
+  assert.equal(ctx.sent.length, 1);
+  await ctx.coordinator.request("codex", target);
+  assert.equal((await ctx.tick()).phase, "reopening", "still open: waited for, not sent again");
+  assert.equal(ctx.sent.length, 1);
+  return ctx;
+};
+test("a timed-out recovery reload that succeeds later is not sent again", async (t) => {
+  const { sent, tick } = await recoveryTimedOut(t);
+  sent[0]!.succeed();
+  assert.equal((await tick()).phase, "done");
+  assert.equal(sent.length, 1);
+});
+test("a timed-out recovery reload that fails later is sent again", async (t) => {
+  const { sent, tick } = await recoveryTimedOut(t);
+  sent[0]!.fail();
+  await tick();
+  assert.equal(sent.length, 2);
+});
+test("a reload that never settles can be claimed again after 5 minutes", async (t) => {
+  const { sent, tick, advance } = await recoveryTimedOut(t);
+  advance(299);
+  await tick();
+  assert.equal(sent.length, 1);
+  advance(1);
+  await tick();
+  assert.equal(sent.length, 2);
+});
+test("codex: the handoff's own timed-out reload is not sent again while it is open", async (t) => {
+  const { coordinator, sent, tick } = slowReloads(t);
+  await coordinator.request("codex", target);
+  assert.equal((await tick()).code, "reopenFailed");
+  await coordinator.control("codex", "reopen");
+  assert.equal((await tick()).phase, "reopening");
+  assert.equal(sent.length, 1);
+  sent[0]!.succeed();
+  assert.equal((await tick()).phase, "done");
+  assert.equal(sent.length, 1);
 });
 test("log: a superseded reopening handoff is logged", async () => {
   const { cli, agents, coordinator, advance, logs } = setup();

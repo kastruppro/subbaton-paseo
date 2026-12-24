@@ -1514,3 +1514,40 @@ test("the Paseo adapter fails instead of returning part of the agent list", asyn
   const port = paseoAgentPort({ agents: { list: async () => ({ entries: [], pageInfo: { hasMore: true, nextCursor: null } }), ref: () => ({}) } })!;
   await assert.rejects(port.list(), /incomplete/i);
 });
+
+// PR-3: a failed write during init is retried; it never disables the coordinator or lets the CLI run first.
+const failingDisk = (store: MemoryStore) => {
+  const save = store.save.bind(store);
+  const disk = { full: true };
+  store.save = async (state) => {
+    if (disk.full) throw new Error("disk full");
+    return save(state);
+  };
+  return disk;
+};
+test("a failed write of the uncertain state is retried; status shows it meanwhile and the CLI waits", async () => {
+  const { cli, agents, coordinator, store } = setup({}, persisted("switching"));
+  agents.agents = [agent("a1", "antigravity"), agent("a2", "antigravity")];
+  const disk = failingDisk(store);
+  await coordinator.init();
+  assert.equal(coordinator.status().handoffs.agy?.phase, "uncertain");
+  await assert.rejects(coordinator.tick(agents));
+  await assert.rejects(coordinator.request("codex", target));
+  assert.equal(coordinator.status().handoffs.agy?.code, "interrupted");
+  assert.equal(cli.switches.length + cli.eventReads.length, 0);
+  disk.full = false;
+  assert.equal((await coordinator.control("agy", "reopen")).result.outcome, "success");
+  await coordinator.tick(agents);
+  assert.deepEqual(agents.reloads, ["a1", "a2"]);
+  assert.equal(cli.switches.length, 0);
+});
+test("a failed first write of the event boundary is retried with the same boundary", async () => {
+  const { cli, coordinator, store, advance } = setup();
+  const disk = failingDisk(store);
+  await assert.rejects(coordinator.tick(null));
+  disk.full = false;
+  advance(100);
+  await coordinator.tick(null);
+  assert.equal(store.saved?.eventWatermark, 1000);
+  assert.deepEqual(cli.eventReads, [1000]);
+});

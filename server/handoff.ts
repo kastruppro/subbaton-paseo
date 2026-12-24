@@ -187,6 +187,8 @@ const refuse = (code: string, message: string): ActionResult => ({ outcome: "err
 export class HandoffCoordinator {
   private state: HandoffState = { schemaVersion: 1, handoffs: { codex: null, agy: null }, eventWatermark: null, handledSwitches: [], notice: null };
   private ready: Promise<void> | null = null;
+  /** What init changed is not on disk yet. */
+  private unsaved = false;
   private chain: Promise<unknown> = Promise.resolve();
   /** Handoffs whose agy sessions were stopped for renewal without a switch (only the final message differs). */
   private noSwitch = new Map<string, boolean>();
@@ -242,8 +244,17 @@ export class HandoffCoordinator {
     this.logLine = options.log ?? ((line) => console.log(line));
   }
 
-  /** Loads persisted state once. A handoff interrupted while the CLI switch ran becomes uncertain. */
+  /**
+   * Loads persisted state once. A handoff interrupted while the CLI switch ran becomes uncertain. A failed write is
+   * tried again on every later call; the loaded state answers status meanwhile.
+   */
   init(): Promise<void> {
+    return this.load().then(() => this.flush()).catch(() => undefined);
+  }
+  private async flush() {
+    if (this.unsaved) await this.persist();
+  }
+  private load(): Promise<void> {
     this.ready ??= (async () => {
       let raw: unknown = null;
       let unreadable = false;
@@ -285,7 +296,7 @@ export class HandoffCoordinator {
         this.state.eventWatermark = this.now();
         changed = true;
       }
-      if (changed) await this.persist();
+      this.unsaved = changed;
     })();
     return this.ready;
   }
@@ -294,10 +305,12 @@ export class HandoffCoordinator {
   }
   private async persist() {
     await this.store.save(this.state);
+    this.unsaved = false;
   }
   /** Serialises every state change: single flight per provider and across ticks/requests. */
   private serial<T>(work: () => Promise<T>): Promise<T> {
-    const run = this.chain.then(() => this.init()).then(work);
+    // Nothing runs (and so no CLI) before what init changed is on disk.
+    const run = this.chain.then(() => this.load()).then(() => this.flush()).then(work);
     this.chain = run.catch(() => undefined);
     return run;
   }

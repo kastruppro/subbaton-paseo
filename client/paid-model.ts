@@ -1,5 +1,6 @@
 import type { Account, PaidUsage, Provider } from "../shared/contracts.js";
 import { relativeAge } from "./display.js";
+import { paidUsable } from "../shared/paid.js";
 import { formatCredits, spokenCredits } from "./credits-format.js";
 
 /** Paid availability is fresh for at most 180 seconds, even if the CLI's flag says fresh. */
@@ -21,25 +22,14 @@ export const paidLabelMaxAgeSeconds = 15 * 60;
 /**
  * Can paid usage carry on once a subscription window is exhausted? Matches the core's PaidUsage.eligible and the
  * app's carriesOn apart from staleness: a reading up to 15 minutes old still counts (the paid lines show its age).
- * Codex: hasCredits is not false, the balance is not <= 0, and either unlimited or hasCredits true with a balance > 0.
- * Claude: extra usage enabled, utilization < 100, used < monthly limit.
  */
 export function paidCarriesOn(account: Pick<Account, "paidUsage" | "limitObservedAt">, now = Date.now() / 1000): "credits" | "extra usage" | null {
   // Codex said the limit was hit: paid usage did not carry on, whatever the credits reading says.
   if (account.limitObservedAt != null) return null;
   const paid = account.paidUsage;
   if (!paid || !Number.isFinite(paid.fetchedAt) || now - paid.fetchedAt > paidLabelMaxAgeSeconds) return null;
-  if (paid.kind === "credits") {
-    if (paid.hasCredits === false) return null;
-    const amount = paid.balance !== undefined && /^[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/.test(paid.balance.trim()) ? Number(paid.balance) : undefined;
-    if (amount !== undefined && amount <= 0) return null;
-    return paid.unlimited === true || (paid.hasCredits === true && amount !== undefined && amount > 0) ? "credits" : null;
-  }
-  if (paid.enabled !== true) return null;
-  if (paid.utilization !== undefined && paid.utilization >= 100) return null;
-  if (paid.monthlyLimit !== undefined && paid.monthlyLimit <= 0) return null;
-  if (paid.monthlyLimit !== undefined && paid.usedCredits !== undefined && paid.usedCredits >= paid.monthlyLimit) return null;
-  return "extra usage";
+  if (!paidUsable(paid)) return null;
+  return paid.kind === "credits" ? "credits" : "extra usage";
 }
 /** Short value for the footer item; null means unknown. */
 export function paidFooterValue(provider: Provider, paid: PaidUsage | undefined): string | null {

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { AgentPort, AgentSnapshot } from "./handoff.js";
 import type { Account, PaidUsage } from "../shared/contracts.js";
+import { paidUsable } from "../shared/paid.js";
 import { ReloadLedger } from "./reload-ledger.js";
 
 // Limited Codex agent continuation (0.9.0). After a verified Codex account switch (the plugin's own
@@ -36,17 +37,7 @@ const shortKey = (key: string) => (key.length > 40 ? key.slice(0, 40) + "…" : 
 /** Paid fallback usable now. Mirrors the core's PaidUsage.eligible (Sources/SubBatonCore/PaidUsage.swift). */
 export function paidEligible(paid: PaidUsage | undefined, now: number): boolean {
   if (!paid || paid.stale || !Number.isFinite(paid.fetchedAt) || now < paid.fetchedAt || now - paid.fetchedAt >= 180) return false;
-  if (paid.kind === "credits") {
-    // Signed, optionally with an exponent (a number balance reaches us as String(n)); <= 0 is never eligible.
-    const amount = paid.balance !== undefined && /^[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/.test(paid.balance.trim()) ? Number(paid.balance) : undefined;
-    if (paid.hasCredits === false || (amount !== undefined && amount <= 0)) return false;
-    return paid.unlimited === true || (paid.hasCredits === true && amount !== undefined && amount > 0);
-  }
-  if (paid.enabled !== true) return false;
-  if (paid.utilization !== undefined && paid.utilization >= 100) return false;
-  if (paid.monthlyLimit !== undefined && paid.monthlyLimit <= 0) return false;
-  if (paid.monthlyLimit !== undefined && paid.usedCredits !== undefined && paid.usedCredits >= paid.monthlyLimit) return false;
-  return true;
+  return paidUsable(paid);
 }
 /**
  * Windows the core always requires on a Codex account (PolicyEngine adds the missing ones as unknown). Real Codex

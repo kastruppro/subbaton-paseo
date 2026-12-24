@@ -1236,3 +1236,46 @@ for (const provider of ["codex", "agy"] as const) {
     });
   }
 }
+
+// Audit 2026-12-24 finding 5: stopped agents stay on record until the owner reopens or dismisses them.
+for (const kind of ["stoppedFailed", "uncertain"] as const) {
+  for (const way of ["reopen", "dismiss"] as const) {
+    test(`agy ${kind}: no new handoff replaces the stopped agents until ${way}`, async () => {
+      const { cli, agents, coordinator, advance } = setup();
+      agents.agents = [agent("a1", "antigravity"), agent("a2", "antigravity")];
+      cli.processes = [proc(11), proc(12)];
+      cli.plan = { ok: true, blockedOnlyByProcesses: true, target };
+      cli.autoOutcome = { kind, code: kind, message: "Stop failed." };
+      advance(61);
+      await coordinator.tick(agents);
+      const stopped = coordinator.status().handoffs.agy!;
+      assert.deepEqual(stopped.affected, ["a1", "a2"]);
+      advance(3600);
+      await coordinator.tick(agents);
+      assert.equal(coordinator.status().handoffs.agy?.id, stopped.id, "no automatic replacement");
+      const refused = await coordinator.request("agy", target);
+      assert.equal(refused.result.code, "agentsStillClosed");
+      assert.match(refused.result.message, /Reopen agents or Dismiss/);
+      assert.equal(refused.handoff?.id, stopped.id);
+      assert.equal(coordinator.status().handoffs.agy?.id, stopped.id);
+      assert.equal((await coordinator.control("agy", way)).result.outcome, "success");
+      if (way === "reopen") await coordinator.tick(agents);
+      assert.equal((await coordinator.request("agy", target)).result.outcome, "success");
+      assert.notEqual(coordinator.status().handoffs.agy?.id, stopped.id);
+    });
+  }
+}
+test("agy: after a failed handoff is dismissed, automatic switching starts again", async () => {
+  const { cli, agents, coordinator, advance } = setup();
+  agents.agents = [agent("a1", "antigravity")];
+  cli.processes = [proc(11)];
+  cli.plan = { ok: true, blockedOnlyByProcesses: true, target };
+  cli.autoOutcome = { kind: "stoppedFailed", code: "stopFailed", message: "Stop failed." };
+  advance(61);
+  await coordinator.tick(agents);
+  await coordinator.control("agy", "dismiss");
+  cli.autoOutcome = { kind: "switched", code: "switched", message: "Switched." };
+  advance(61);
+  await coordinator.tick(agents);
+  assert.equal(cli.autoRuns.length, 2);
+});

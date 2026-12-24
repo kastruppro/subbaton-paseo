@@ -160,6 +160,8 @@ const MANUAL_RESUME_NOTE = " A stopped session had no saved conversation ID (no 
 const supersedable = (h: Handoff | null) => !!h && h.provider === "codex" && h.phase === "reopening";
 const busyStatus = (a: AgentSnapshot) => a.activeTurn || a.status === "running" || a.status === "initializing";
 const terminal = (h: Handoff | null) => !h || !(activePhases as readonly string[]).includes(h.phase);
+/** A failed or uncertain agy handoff that is the only record of agents left stopped: nothing may replace it. */
+const agyStillClosed = (h: Handoff | null) => !!h && h.provider === "agy" && (h.phase === "failed" || h.phase === "uncertain") && h.affected.some((id) => !h.reopened.includes(id));
 const ok = (code: string, message: string): ActionResult => ({ outcome: "success", code, message });
 const refuse = (code: string, message: string): ActionResult => ({ outcome: "error", code, message });
 
@@ -328,6 +330,8 @@ export class HandoffCoordinator {
       // takes over (its own ledger key reloads every agent onto the new login).
       if (!terminal(current) && !supersedable(current))
         return { result: refuse("busy", "A handoff for this provider is already in progress."), handoff: current };
+      if (agyStillClosed(current))
+        return { result: refuse("agentsStillClosed", "Agents from the last agy handoff are still closed. Use Reopen agents or Dismiss first."), handoff: current };
       const account = this.cli.knownAccount(provider, target);
       if (!account)
         return { result: refuse("unknownAccount", "Reload status and choose a known saved account."), handoff: current };
@@ -546,7 +550,7 @@ export class HandoffCoordinator {
    * switch, run it with --stop-agy limited to Paseo's own idle sessions, then reopen them.
    */
   private async pollAgyAuto() {
-    if (this.now() - this.lastAgyPlan < 60 || this.now() < this.agyRetryAt || !terminal(this.state.handoffs.agy)) return;
+    if (this.now() - this.lastAgyPlan < 60 || this.now() < this.agyRetryAt || !terminal(this.state.handoffs.agy) || agyStillClosed(this.state.handoffs.agy)) return;
     const settings = await this.settings();
     if (!settings.closeAgyForAutomaticSwitch) return;
     this.lastAgyPlan = this.now();

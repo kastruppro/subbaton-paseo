@@ -862,12 +862,17 @@ export class SubBatonService {
   /** null when the known status has the target. Never reads anything, so it can sit right before a switch. */
   private targetProblem(provider: Provider, target: string): SwitchOutcome | null {
     // Unreadable is not the same as unknown: the handoff keeps waiting and tries again.
-    if (!this.knownStatus) return { kind: "busy", code: "statusUnreadable", message: "SubBaton status could not be read." };
+    const unreadable = (message: string): SwitchOutcome => ({ kind: "busy", code: "statusUnreadable", message });
+    if (!this.knownStatus) return unreadable("SubBaton status could not be read.");
+    // The aggregate status succeeds with an empty row when one provider's snapshot is missing or unreadable.
+    const row = this.knownStatus.providers.find((p) => p.provider === provider);
+    if (row?.cacheStatus !== "available") return unreadable(row ? `SubBaton's saved ${provider} status is ${row.cacheStatus}.` : `SubBaton reported no ${provider} status.`);
     return this.knownAccount(provider, target) ? null : unknownTarget;
   }
   async checkTarget(provider: HandoffProvider, target: string): Promise<SwitchOutcome | null> {
     // The known accounts are memory only: after a plugin restart no client may have read them yet.
-    if (!this.knownStatus) await this.status();
+    // An unreadable row is read again (status() itself reuses a result for 15 seconds).
+    if (this.targetProblem(provider, target)?.kind === "busy") await this.status();
     return this.targetProblem(provider, target);
   }
   /** Runs a handoff switch: fixed argv, verified outcome required, stop detection on refusal. */

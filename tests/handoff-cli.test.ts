@@ -57,7 +57,7 @@ test("handoff switch refuses unknown targets, foreign flags and concurrent mutat
   assert.equal((await service.handoffSwitch("agy", target, { onlyPids: [1] })).kind, "refused");
   assert.equal((await service.handoffSwitch("agy", target, { onlyPids: [5, 5] })).kind, "refused");
   assert.equal((await service.handoffSwitch("agy", target, { onlyPids: Array.from({ length: 65 }, (_, i) => i + 2) })).kind, "refused");
-  assert.equal((await service.handoffSwitch("codex", target, {})).kind, "refused");
+  assert.equal((await service.handoffSwitch("codex", target, {})).code, "statusUnreadable", "no codex row");
   assert.equal((await service.agyAutoRunOnce([])).kind, "refused");
   assert.equal(cli.calls.length, before);
 });
@@ -259,3 +259,48 @@ test("after a restart the status is read before the last idle check, never betwe
   assert.equal(cli.calls.at(-1)?.argv[0], "codex");
   assert.equal(atList[1], cli.calls.length - 1, "the switch is the only CLI call after the final idle check");
 });
+
+// PR-4: the aggregate status succeeds although one provider row cannot be read.
+for (const [name, rows] of [
+  ["unavailable", [{ provider: "agy", cacheStatus: "unavailable", accounts: [] }]],
+  ["missing", [{ provider: "agy", cacheStatus: "missing", accounts: [] }]],
+  ["absent", []],
+] as const) {
+  test(`an agy status row that is ${name} keeps the handoff waiting, is read again and is named at expiry`, async () => {
+    const { cli, service, advance, coordinator, later } = restartedCoordinator("agy");
+    cli.on(["status"], ok({ ...status, providers: rows }));
+    cli.on(["agy", "processes"], ok({ processes: [] }));
+    cli.on(["agy", "switch"], ok({ outcome: "switched", postSwitchVerification: "verified" }));
+    await service.status(); // cached as the known status
+    assert.equal((await service.handoffSwitch("agy", target, {})).code, "statusUnreadable");
+    const healthy = ok({ ...status, providers: [{ ...status.providers[0], provider: "agy" }] });
+    const port = { list: async () => [], reload: async () => {} };
+    // Queue it while the row is readable, then lose the row, as after a plugin restart.
+    advance();
+    cli.on(["status"], healthy);
+    await service.status();
+    await coordinator.request("agy", target);
+    advance();
+    cli.on(["status"], ok({ ...status, providers: rows }));
+    await service.status();
+    await coordinator.tick(port);
+    assert.equal(coordinator.status().handoffs.agy?.phase, "waiting");
+    assert.equal(coordinator.status().handoffs.agy?.code, "statusUnreadable");
+    advance();
+    cli.on(["status"], healthy);
+    await coordinator.tick(port);
+    assert.equal(coordinator.status().handoffs.agy?.phase, "done");
+    // Never readable again: the expiry says why it waited.
+    await coordinator.control("agy", "dismiss");
+    await coordinator.request("agy", target);
+    advance();
+    cli.on(["status"], ok({ ...status, providers: rows }));
+    await service.status();
+    await coordinator.tick(port);
+    later(3600);
+    await coordinator.tick(port);
+    const h = coordinator.status().handoffs.agy!;
+    assert.equal(h.phase, "expired");
+    assert.match(h.message, rows.length ? new RegExp(`agy status is ${name}`) : /no agy status/);
+  });
+}

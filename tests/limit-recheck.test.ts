@@ -509,3 +509,86 @@ test("host: an agent whose session open was never seen (unknown) reports the lim
   assert.ok(lines.some((l) => /attribution unknown, sent \(core plausibility gate applies\)/.test(l)), lines.join("\n"));
   h.host.cleanup();
 });
+
+/** A recheck whose CLI answers come from a list; the last one repeats. */
+function answering(replies: Reply[]) {
+  const calls: string[] = [];
+  const recheck: LimitRecheck = {
+    runOnceObserved: async (id) => {
+      calls.push(`run-once:${id ?? "plain"}`);
+      return replies[Math.min(calls.length - 1, replies.length - 1)]!;
+    },
+    onSwitched: () => void calls.push("switched"),
+  };
+  return { recheck, calls };
+}
+function retrying(rc: ReturnType<typeof answering>, active: () => string | null = () => ACTIVE, retryMs = 5) {
+  const logs: string[] = [];
+  const clock = { t: 1000 };
+  const accountUsage = async () => ({ id: ACTIVE, activatedAt: 500, windows: [] }) as never;
+  const recovery = new LimitedAgentRecovery(memoryStore(), async () => true, async () => active(), () => clock.t, 30_000, (l) => void logs.push(l), accountUsage, undefined, rc.recheck, undefined, 5, retryMs);
+  return { recovery, clock, logs };
+}
+const limited = async (r: ReturnType<typeof retrying>, id = "a", openedAt = 600) => {
+  r.clock.t = openedAt;
+  r.recovery.sessionOpened(id, "create");
+  r.clock.t = 1000;
+  await r.recovery.turnBefore(agent(id), "t1");
+  await r.recovery.turnAfter(agent(id), "t1", failed);
+};
+const switched: Reply = { outcome: "switched", reason: "thresholdReached", limitObserved: "recorded" };
+
+test("a busy recheck is retried for the same account until the CLI runs it", async () => {
+  // The three shapes of busy: the plugin's own guard, a CLI error, and a deferred run.
+  for (const busy of [{ outcome: "busy" }, { outcome: "error", reason: "busy" }, { outcome: "deferred", reason: "busy" }]) {
+    const rc = answering([busy, switched]);
+    const r = retrying(rc);
+    await limited(r);
+    await r.recovery.recheckIdle();
+    assert.deepEqual(rc.calls, [`run-once:${ACTIVE}`, `run-once:${ACTIVE}`, "switched"], busy.outcome);
+  }
+});
+test("busy retries are capped", async () => {
+  const rc = answering([{ outcome: "busy" }]);
+  const r = retrying(rc);
+  await limited(r);
+  await r.recovery.recheckIdle();
+  assert.equal(rc.calls.length, 4);
+  assert.ok(has(r, /recheck gave up reason=busy/), r.logs.join("\n"));
+});
+test("a retry after an account change does not report the old limit for the new account", async () => {
+  let active = ACTIVE;
+  const rc = answering([{ outcome: "busy" }, { outcome: "stay", reason: "belowThreshold" }]);
+  const run = rc.recheck.runOnceObserved;
+  rc.recheck.runOnceObserved = async (id) => {
+    const reply = await run(id);
+    active = "22222222-2222-4222-8222-222222222222";
+    return reply;
+  };
+  const r = retrying(rc, () => active);
+  await limited(r);
+  await r.recovery.recheckIdle();
+  assert.deepEqual(rc.calls, [`run-once:${ACTIVE}`, "run-once:plain"]);
+});
+test("no parallel recheck while one waits to retry; a current-login limit that joins it is reported", async () => {
+  const rc = answering([{ outcome: "busy" }, { outcome: "stay", reason: "belowThreshold" }]);
+  const r = retrying(rc, () => ACTIVE, 40);
+  await limited(r, "old", 400); // opened before the activation: plain
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  r.clock.t += 120;
+  await limited(r, "current", 600);
+  await r.recovery.recheckIdle();
+  assert.deepEqual(rc.calls, ["run-once:plain", `run-once:${ACTIVE}`]);
+});
+test("stop ends the retries at once and starts no new recheck", async () => {
+  const rc = answering([{ outcome: "busy" }]);
+  const r = retrying(rc, () => ACTIVE, 60_000);
+  await limited(r);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  r.recovery.stop();
+  await r.recovery.recheckIdle();
+  r.clock.t += 120;
+  await limited(r, "b");
+  await r.recovery.recheckIdle();
+  assert.equal(rc.calls.length, 1);
+});

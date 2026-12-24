@@ -122,6 +122,7 @@ export function registerHandoff(
     capture,
     cleanup: () => {
       clearInterval(timer);
+      recovery.stop();
       removeHook();
       removeBefore();
       removeOpen();

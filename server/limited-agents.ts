@@ -90,6 +90,11 @@ export interface LimitRecheck {
 }
 /** At most one recheck per provider in this window. */
 export const recheckWindowSeconds = 60;
+/** A recheck that finds SubBaton busy (a plugin action or the poller's lock) is tried again this many times. */
+export const recheckBusyRetries = 3;
+type RecheckReply = Awaited<ReturnType<LimitRecheck["runOnceObserved"]>>;
+/** The plugin's own guard answers "busy"; the CLI answers error or deferred with that reason. */
+const isBusy = (reply: RecheckReply) => reply.outcome === "busy" || reply.reason === "busy";
 
 export interface HookAgent {
   id: string;
@@ -169,6 +174,8 @@ export class LimitedAgentRecovery {
     private recheckTimeoutMs = 120_000,
     /** Limits that arrive within this window share one recheck (attribution is collected over the burst). */
     private recheckCollectMs = 250,
+    /** Wait before a busy recheck is tried again. */
+    private recheckRetryMs = 30_000,
   ) {
     // A successful reload (by the handoff or by this recovery) restarts the agent's app-server: that is its open time too.
     this.ledger.onReloaded = (agentId) => this.sessionOpened(agentId, "reload");
@@ -240,6 +247,14 @@ export class LimitedAgentRecovery {
   private burst: AgentFacts[] | null = null;
   /** When each agent's current turn started (memory only; unknown after a plugin restart). */
   private turnStarts = new Map<string, number>();
+  private stopped = false;
+  /** Ends the wait before a retry at once. */
+  private endRetryWait: (() => void) | null = null;
+  /** The plugin shuts down: no more rechecks or retries. */
+  stop(): void {
+    this.stopped = true;
+    this.endRetryWait?.();
+  }
   /** Resolves when the running recheck (if any) is done. */
   recheckIdle(): Promise<void> {
     return this.rechecking ?? Promise.resolve();
@@ -271,7 +286,7 @@ export class LimitedAgentRecovery {
   }
   /** Single-flight and debounced: several agents hitting the limit together cause one recheck, at most once per minute. */
   private recheckSoon(facts: AgentFacts) {
-    if (!this.recheck) return;
+    if (!this.recheck || this.stopped) return;
     // still collecting: this agent joins the burst
     this.burst?.push(facts);
     const key = `recheck|${Math.floor(this.lastRecheckAt)}`;
@@ -288,38 +303,64 @@ export class LimitedAgentRecovery {
   private async runRecheck(recheck: LimitRecheck) {
     try {
       await new Promise((resolve) => setTimeout(resolve, this.recheckCollectMs));
+      // Stays open while retries wait, so a later limit on the current login still gets reported.
       const burst = this.burst ?? [];
-      this.burst = null;
       const account = await this.currentAccount().catch(() => null);
       if (!account) return void this.say("recheck skipped reason=no active Codex account in the status");
       this.say(`recheck started provider=codex account=${short(account)}`);
       // Reference: the active account's activation time (status), else the adopted switch of this account.
       const info = await withTimeout(this.accountUsage?.(account) ?? Promise.resolve(null), this.timeoutMs).catch(() => null);
       const activatedAt = info?.activatedAt ?? (this.pending?.accountId === account ? this.pending.since : undefined);
-      const kinds = burst.map((facts) => this.classify(facts, activatedAt));
-      // One current or unknown agent is enough; agents known to run on an old login never count.
-      const report = kinds.some((kind) => kind !== "old");
-      if (report && !kinds.includes("current"))
-        this.say("recheck attribution unknown, sent (core plausibility gate applies)");
-      const render = (decision: Awaited<ReturnType<LimitRecheck["runOnceObserved"]>>, observed: string) =>
-        `${observed}decision=${decision.outcome.slice(0, 40)} reason=${(decision.reason ?? "none").slice(0, 60)}`;
-      let decision = await withTimeout(recheck.runOnceObserved(report ? account : null), this.recheckTimeoutMs);
-      if (report && decision.outcome === "invalidInput") {
-        // An older CLI does not know the flag: the immediate evaluation still runs, plain, once.
-        decision = await withTimeout(recheck.runOnceObserved(null), this.recheckTimeoutMs);
-        this.say(`recheck ${render(decision, "limitObserved=unsupported (invalidInput), fell back to plain run-once ")}`);
-      } else if (!report) {
-        this.say(`recheck run-once ${render(decision, "limitObserved=skipped reason=agent not on the current login ")}`);
-      } else {
-        this.say(
-          `recheck run-once limitObserved=${(decision.limitObserved ?? "unknown").slice(0, 20)} reason=${(decision.limitObservedReason ?? "none").slice(0, 40)} decision=${decision.outcome.slice(0, 40)} reason=${(decision.reason ?? "none").slice(0, 60)}`,
-        );
+      let flagSupported = true;
+      for (let retry = 0; !this.stopped; retry++) {
+        const kinds = burst.map((facts) => this.classify(facts, activatedAt));
+        // One current or unknown agent is enough; agents known to run on an old login never count.
+        let report = kinds.some((kind) => kind !== "old");
+        // The limit belongs to the account that was active then; never report it for a later one.
+        if (report && retry > 0 && (await this.currentAccount().catch(() => null)) !== account) {
+          report = false;
+          this.say("recheck retry without limitObserved reason=active account changed or unreadable");
+        }
+        if (report && !kinds.includes("current"))
+          this.say("recheck attribution unknown, sent (core plausibility gate applies)");
+        const render = (decision: RecheckReply, observed: string) =>
+          `${observed}decision=${decision.outcome.slice(0, 40)} reason=${(decision.reason ?? "none").slice(0, 60)}`;
+        let decision = await withTimeout(recheck.runOnceObserved(report && flagSupported ? account : null), this.recheckTimeoutMs);
+        if (report && flagSupported && decision.outcome === "invalidInput") {
+          // An older CLI does not know the flag: the immediate evaluation still runs, plain, once.
+          flagSupported = false;
+          decision = await withTimeout(recheck.runOnceObserved(null), this.recheckTimeoutMs);
+          this.say(`recheck ${render(decision, "limitObserved=unsupported (invalidInput), fell back to plain run-once ")}`);
+        } else if (!report || !flagSupported) {
+          this.say(`recheck run-once ${render(decision, `limitObserved=skipped reason=${flagSupported ? "agent not on the current login" : "unsupported"} `)}`);
+        } else {
+          this.say(
+            `recheck run-once limitObserved=${(decision.limitObserved ?? "unknown").slice(0, 20)} reason=${(decision.limitObservedReason ?? "none").slice(0, 40)} decision=${decision.outcome.slice(0, 40)} reason=${(decision.reason ?? "none").slice(0, 60)}`,
+          );
+        }
+        if (decision.outcome === "switched") recheck.onSwitched?.();
+        if (!isBusy(decision)) return;
+        if (retry >= recheckBusyRetries) return void this.say("recheck gave up reason=busy");
+        this.say(`recheck retry ${retry + 1}/${recheckBusyRetries} in ${this.recheckRetryMs / 1000} s reason=busy`);
+        await this.retryWait();
+        // The once-per-window limit counts from the last CLI call.
+        this.lastRecheckAt = this.now();
       }
-      if (decision.outcome === "switched") recheck.onSwitched?.();
     } catch (error) {
-      this.burst = null;
       this.say(`recheck skipped reason=${error instanceof Error && error.message === "timeout" ? "timeout" : "unexpected error"}`);
+    } finally {
+      this.burst = null;
     }
+  }
+  private retryWait(): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(resolve, this.recheckRetryMs);
+      this.endRetryWait = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
   }
 
   private forget(agentId: string, reason?: string) {

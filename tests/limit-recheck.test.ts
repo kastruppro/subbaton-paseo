@@ -747,3 +747,44 @@ test("no retry is launched after the 12 minutes", async () => {
   await recovery.recheckIdle();
   assert.deepEqual(launched, [0]);
 });
+
+/** The status read answers from `reads` (the last one repeats); null is unreadable. Each read is 30 s of fake time. */
+function flaky(reads: (string | null)[], replies: Reply[], activatedAt = 500) {
+  const rc = answering(replies);
+  const logs: string[] = [];
+  const clock = { t: 1000 };
+  let n = 0;
+  const read = async () => {
+    if (n > 0) clock.t += 30;
+    if (n > 100) throw new Error("the series never ends");
+    return reads[Math.min(n++, reads.length - 1)]!;
+  };
+  const accountUsage = async (id: string) => ({ id, activatedAt, windows: [] }) as never;
+  const recovery = new LimitedAgentRecovery(memoryStore(), async () => true, read, () => clock.t, 30_000, (l) => void logs.push(l), accountUsage, undefined, rc.recheck, undefined, 1, 1);
+  return { recovery, clock, logs, calls: rc.calls };
+}
+test("an unreadable status during the retries is waited out, not taken for an account change", async () => {
+  const r = flaky([ACTIVE, null, ACTIVE], [busyReply, { outcome: "stay" }]);
+  await limited(r);
+  await r.recovery.recheckIdle();
+  assert.deepEqual(r.calls, [`run-once:${ACTIVE}`, `run-once:${ACTIVE}`], r.logs.join("\n"));
+});
+test("an unreadable status at the start of the series keeps the report", async () => {
+  const r = flaky([null, null, ACTIVE], [{ outcome: "stay" }]);
+  await limited(r);
+  await r.recovery.recheckIdle();
+  assert.deepEqual(r.calls, [`run-once:${ACTIVE}`], r.logs.join("\n"));
+});
+test("a status that stays unreadable ends after 12 minutes without a CLI call", async () => {
+  const r = flaky([null], [{ outcome: "stay" }]);
+  await limited(r);
+  await r.recovery.recheckIdle();
+  assert.deepEqual(r.calls, []);
+  assert.ok(has(r, /recheck gave up reason=status unreadable/), r.logs.join("\n"));
+});
+test("a limit from before the activation of the first readable account is not reported for it", async () => {
+  const r = flaky([null, ACTIVE], [{ outcome: "stay" }], 1001);
+  await limited(r);
+  await r.recovery.recheckIdle();
+  assert.deepEqual(r.calls, ["run-once:plain"], r.logs.join("\n"));
+});

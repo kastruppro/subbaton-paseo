@@ -273,7 +273,9 @@ export class LimitedAgentRecovery {
    * the login it started with, so a session opened before the activation is on an old login. A session that opened after
    * the limited turn started cannot be the process that ran it (a reload in the gap before the hook), so it proves nothing.
    */
-  private classify(facts: AgentFacts, activatedAt: number | undefined): "current" | "old" | "unknown" {
+  private classify(facts: Report, activatedAt: number | undefined): "current" | "old" | "unknown" {
+    // A limit that came in before the activation cannot be this account's.
+    if (activatedAt !== undefined && facts.at < activatedAt) return "old";
     if (facts.opened === undefined || activatedAt === undefined) return "unknown";
     if (facts.opened < activatedAt) return "old";
     if (facts.turnStart === undefined) return "unknown";
@@ -313,11 +315,9 @@ export class LimitedAgentRecovery {
       if (this.stopped) return;
       // Stays open for the whole series, so a limit that arrives while it runs joins it.
       const burst = this.burst ?? [];
-      let account = await this.currentAccount().catch(() => null);
-      if (this.stopped) return;
-      if (!account) return void this.say("recheck skipped reason=no active Codex account in the status");
-      this.say(`recheck started provider=codex account=${short(account)}`);
-      let activatedAt = await this.activationOf(account);
+      // Known from the first readable status on.
+      let account: string | null = null;
+      let activatedAt: number | undefined;
       let started = this.now();
       let seen = started;
       let flagSupported = true;
@@ -327,6 +327,12 @@ export class LimitedAgentRecovery {
       while (!this.stopped) {
         const active = await this.currentAccount().catch(() => null);
         if (this.stopped) return;
+        if (active && !account) {
+          account = active;
+          this.say(`recheck started provider=codex account=${short(account)}`);
+          activatedAt = await this.activationOf(account);
+          if (this.stopped) return;
+        }
         if (active === account) seen = this.now();
         else if (active) {
           // Limits since the change belong to the new account: the old series ends and theirs starts.
@@ -346,14 +352,17 @@ export class LimitedAgentRecovery {
         const kinds = burst.map((facts) => this.classify(facts, activatedAt));
         // One current or unknown agent is enough; agents known to run on an old login never count.
         // The limit belongs to the account that was active then; never report it for a later one.
-        const report = active === account && kinds.some((kind) => kind !== "old");
+        const report = active !== null && active === account && kinds.some((kind) => kind !== "old");
         if (report && !kinds.includes("current"))
           this.logOnce("", `unattributed|${started}`, "recheck attribution unknown, sent (core plausibility gate applies)");
-        const why = !flagSupported ? "unsupported" : active === account ? "agent not on the current login" : "active account changed or unreadable";
+        const why = !flagSupported ? "unsupported" : active === account ? "agent not on the current login" : "active account changed";
         const render = (decision: RecheckReply, observed: string) =>
           `${observed}decision=${decision.outcome.slice(0, 40)} reason=${(decision.reason ?? "none").slice(0, 60)}`;
         let fellBack = false;
-        let decision = await withTimeout(recheck.runOnceObserved(report && flagSupported ? account : null), this.recheckTimeoutMs);
+        // An unreadable status is no account change: nothing is launched, it is waited for like a busy SubBaton.
+        let decision: RecheckReply = active
+          ? await withTimeout(recheck.runOnceObserved(report && flagSupported ? account : null), this.recheckTimeoutMs)
+          : { outcome: "busy" };
         if (report && flagSupported && decision.outcome === "invalidInput") {
           // An older CLI does not know the flag: the immediate evaluation still runs, plain, once.
           flagSupported = false;
@@ -364,7 +373,7 @@ export class LimitedAgentRecovery {
         if (this.stopped) return;
         const busy = isBusy(decision);
         // Retries are silent: the first busy answer and the end result are logged.
-        if (!busy || !busyLogged) {
+        if (active && (!busy || !busyLogged)) {
           if (fellBack) this.say(`recheck ${render(decision, "limitObserved=unsupported (invalidInput), fell back to plain run-once ")}`);
           else if (!report || !flagSupported) this.say(`recheck run-once ${render(decision, `limitObserved=skipped reason=${why} `)}`);
           else
@@ -382,13 +391,13 @@ export class LimitedAgentRecovery {
           if (!missed) return;
         } else if (this.now() - started + this.recheckRetryMs / 1000 > recheckBusyMaxSeconds) {
           // No further launch for this account, but a limit already reported for a new one is not dropped with it.
-          this.say("recheck gave up reason=busy");
+          this.say(`recheck gave up reason=${active ? "busy" : "status unreadable"}`);
           const now = await this.currentAccount().catch(() => null);
-          if (this.stopped || !now || now === account || !(await this.limitsSinceChange(now, burst, seen)).reports.length) return;
+          if (this.stopped || !account || !now || now === account || !(await this.limitsSinceChange(now, burst, seen)).reports.length) return;
           expired = true;
         } else if (!busyLogged) {
           busyLogged = true;
-          this.say(`recheck busy, retrying every ${this.recheckRetryMs / 1000} s for up to ${recheckBusyMaxSeconds / 60} min`);
+          this.say(`recheck ${active ? "busy" : "status unreadable"}, retrying every ${this.recheckRetryMs / 1000} s for up to ${recheckBusyMaxSeconds / 60} min`);
         }
         await this.retryWait();
         // The once-per-window limit counts from the last CLI call.

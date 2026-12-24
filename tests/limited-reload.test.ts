@@ -167,20 +167,26 @@ test("the interval runs recovery: a parked candidate continues once the target s
 
 test("only parked candidates: the timer runs the recovery at most once a minute; a finished turn and a new switch run it at once", async () => {
   const h = await harness({ agents: { p: "idle", q: "idle" }, intervalMs: 10 });
+  const recovery = h.host.recovery;
   let runs = 0;
-  const run = h.host.recovery.run.bind(h.host.recovery);
-  h.host.recovery.run = (port) => (runs++, run(port));
+  const run = recovery.run.bind(recovery);
+  recovery.run = (port) => (runs++, run(port));
+  const until = async (done: () => boolean) => {
+    for (let i = 0; i < 400 && !done(); i++) await sleep(5);
+    assert.ok(done());
+  };
   await h.externalSwitch(A, "ev5");
+  h.host.coordinator.pollEventsSoon(); // the 10 ms timer may have polled before the event was there
   await h.limited("p"); // parked: the limit came after the switch and nothing shows headroom
+  await until(() => recovery.hasPending() && !recovery.timerDue());
   await h.settle();
   runs = 0;
   await sleep(150);
   assert.equal(runs, 0, "nothing can change within the minute");
   await h.limited("q");
-  await h.settle();
   assert.ok(runs >= 1, "a finished turn still runs it");
-  runs = 0;
   await h.manualSwitch(B);
-  assert.deepEqual(h.sends().sort(), [`send:p:${text}`, `send:q:${text}`], "a new switch continues them at once");
+  await until(() => h.sends().length === 2); // far sooner than the minute
+  assert.deepEqual(h.sends().sort(), [`send:p:${text}`, `send:q:${text}`]);
   h.cleanup();
 });

@@ -189,7 +189,7 @@ const refuse = (code: string, message: string): ActionResult => ({ outcome: "err
 export class HandoffCoordinator {
   private state: HandoffState = { schemaVersion: 1, handoffs: { codex: null, agy: null }, eventWatermark: null, handledSwitches: [], notice: null };
   private ready: Promise<void> | null = null;
-  /** What init changed is not on disk yet. */
+  /** The state in memory is not on disk yet: the next call writes it before anything else runs. */
   private unsaved = false;
   private chain: Promise<unknown> = Promise.resolve();
   /** Handoffs whose agy sessions were stopped for renewal without a switch (only the final message differs). */
@@ -306,12 +306,13 @@ export class HandoffCoordinator {
     Object.assign(h, patch, { updatedAt: this.now() });
   }
   private async persist() {
+    this.unsaved = true;
     await this.store.save(this.state);
     this.unsaved = false;
   }
   /** Serialises every state change: single flight per provider and across ticks/requests. */
   private serial<T>(work: () => Promise<T>): Promise<T> {
-    // Nothing runs (and so no CLI) before what init changed is on disk.
+    // Nothing runs (and so no CLI) before an earlier failed write is on disk.
     const run = this.chain.then(() => this.load()).then(() => this.flush()).then(work);
     this.chain = run.catch(() => undefined);
     return run;
@@ -673,7 +674,7 @@ export class HandoffCoordinator {
       return;
     }
     if (h.phase === "waiting") await this.waitAndSwitch(h, agents);
-    if (h.phase === "reopening") await this.reopen(h, agents, await this.settings());
+    if (h.phase === "reopening") await this.reopen(h, agents);
   }
 
   private async waitAndSwitch(h: Handoff, agents: AgentPort) {
@@ -820,13 +821,16 @@ export class HandoffCoordinator {
     // Persist the affected set before the CLI runs so a crash can be reported precisely.
     this.update(h, { phase: "switching", affected, waitingFor: 0, code: "switching", message: h.provider === "agy" && h.trigger === "automaticSwitch" && h.target === null ? `Closing ${affected.length} idle agy ${affected.length === 1 ? "agent" : "agents"}, renewing candidate accounts (up to 10 minutes) and switching.` : h.provider === "agy" && affected.length ? `Closing ${affected.length} idle agy ${affected.length === 1 ? "agent" : "agents"} and switching.` : "Switching." });
     let again: AgentSnapshot[];
+    let reopenSeconds: number;
     try {
       await this.persist();
+      // Read now: once the CLI has answered, nothing that can fail may stand between its answer and the reopening.
+      reopenSeconds = (await this.settings()).idleWaitMinutes * 60;
       // Review L1: re-check right before the CLI runs; anything busy or a changed idle set goes back to waiting.
       again = (await agents.list()).filter((a) => a.provider === paseoProviderId[h.provider]);
     } catch {
       // The CLI has not run, so nothing is stopped or switched and a later tick may try again.
-      this.update(h, { phase: "waiting", affected: [], code: "switchNotStarted", message: "Saving the handoff or reading Paseo's agents failed before the switch. Nothing was stopped or switched; retrying." });
+      this.update(h, { phase: "waiting", affected: [], code: "switchNotStarted", message: "Saving the handoff or reading the settings or Paseo's agents failed before the switch. Nothing was stopped or switched; retrying." });
       return;
     }
     const idleNow = again.filter((a) => reloadable(h.provider, a)).map((a) => a.id).sort();
@@ -840,7 +844,8 @@ export class HandoffCoordinator {
         : await this.cli.switchAccount(h.provider, h.target!, options);
     if (h.provider === "codex" && out.kind === "switched" && out.transaction) {
       this.rememberSwitch("txn:" + out.transaction);
-      await this.persist();
+      // The switch is done whether or not this write works; a failed one is tried again.
+      await this.persist().catch(() => undefined);
     }
     const daemonOutcome = out.daemonOutcome ?? null;
     if (out.retryAt !== undefined) this.agyRetryAt = out.retryAt;
@@ -860,7 +865,7 @@ export class HandoffCoordinator {
         const reload = h.provider === "agy" ? affected.length > 0 : out.kind === "switched" && affected.length > 0;
         this.update(h, {
           phase: reload ? "reopening" : "done",
-          deadline: this.now() + (await this.settings()).idleWaitMinutes * 60,
+          deadline: this.now() + reopenSeconds,
           daemonOutcome,
           code: out.kind === "switched" ? "switched" : "alreadyActive",
           ...(h.provider === "codex" && out.kind === "switched" && out.transaction ? { switchKey: "txn:" + out.transaction } : {}),
@@ -883,7 +888,7 @@ export class HandoffCoordinator {
         this.agyRenewHoldUntil = this.now() + AGY_RENEW_HOLD_SECONDS;
         this.update(h, {
           phase: affected.length > 0 ? "reopening" : "done",
-          deadline: this.now() + (await this.settings()).idleWaitMinutes * 60,
+          deadline: this.now() + reopenSeconds,
           daemonOutcome,
           code: "stoppedNoSwitch",
           message: (affected.length > 0 ? "agy sessions were stopped to renew candidate accounts; no switch was needed. Reopening agents with their saved conversations." : "agy sessions were stopped to renew candidate accounts; no switch was needed. No Paseo agents needed reopening.") + (out.manualResumeRequired ? MANUAL_RESUME_NOTE : ""),
@@ -912,7 +917,7 @@ export class HandoffCoordinator {
     }
   }
 
-  private async reopen(h: Handoff, agents: AgentPort, _settings: HandoffSettings) {
+  private async reopen(h: Handoff, agents: AgentPort) {
     let waiting = 0;
     const logKey = shortKey(h.switchKey ?? h.id);
     const stat = this.stats.get(h.id) ?? { closed: 0, byRecovery: 0 };

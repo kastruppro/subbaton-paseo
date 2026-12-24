@@ -1190,13 +1190,6 @@ const afterCli: Record<string, (ctx: Ready) => void> = {
       throw new Error("lost");
     };
   },
-  "the settings read after the CLI": (ctx) => {
-    const run = ctx.cli.switchAccount.bind(ctx.cli);
-    ctx.cli.switchAccount = async (p, t, o) => {
-      ctx.faults.settings = true;
-      return run(p, t, o);
-    };
-  },
 };
 for (const provider of ["codex", "agy"] as const) {
   for (const [name, fail] of Object.entries(beforeCli)) {
@@ -1213,10 +1206,7 @@ for (const provider of ["codex", "agy"] as const) {
       assert.equal(ctx.cli.switches.length, 1);
     });
   }
-  const after = { ...afterCli };
-  // Only Codex saves between the CLI call and the phase change (the handled transaction).
-  if (provider === "codex") after["the save after the CLI"] = (ctx) => failSaveOnce(ctx, () => ctx.cli.switches.length > 0);
-  for (const [name, fail] of Object.entries(after)) {
+  for (const [name, fail] of Object.entries(afterCli)) {
     test(`${provider}: a throw in ${name} ends uncertain, keeps the agents and never runs the CLI again`, async () => {
       const ctx = await readyHandoff(provider);
       fail(ctx);
@@ -1614,3 +1604,56 @@ for (const [phase, code] of [["uncertain", "uncertain"], ["failed", "stopFailed"
     assert.equal((await coordinator.request("agy", target)).result.code, "agentsStillClosed");
   });
 }
+
+// R3 and PR-11: once the CLI has answered, a failing settings read or save must not lose the result.
+const failures: Record<string, (ctx: Ready) => void> = {
+  "settings read": (ctx) => {
+    const run = ctx.cli.switchAccount.bind(ctx.cli);
+    ctx.cli.switchAccount = async (p, t, o) => {
+      ctx.faults.settings = true;
+      return run(p, t, o);
+    };
+  },
+  save: (ctx) => failSaveOnce(ctx, () => ctx.cli.switches.length > 0),
+};
+for (const provider of ["codex", "agy"] as const) {
+  for (const [name, fail] of Object.entries(failures)) {
+    test(`${provider}: a failing ${name} after a verified answer still reopens the agents`, async () => {
+      const ctx = await readyHandoff(provider);
+      fail(ctx);
+      await ctx.coordinator.tick(ctx.agents).catch(() => undefined);
+      ctx.faults.settings = false;
+      await ctx.coordinator.tick(ctx.agents);
+      assert.equal(ctx.coordinator.status().handoffs[provider]?.phase, "done");
+      assert.equal(ctx.store.saved?.handoffs[provider]?.phase, "done");
+      assert.deepEqual(ctx.agents.reloads, ["a1"]);
+      assert.equal(ctx.cli.switches.length, 1);
+    });
+  }
+}
+test("a save after the answer that keeps failing is written by a later tick", async () => {
+  const ctx = await readyHandoff("codex");
+  ctx.agents.agents = [];
+  const save = ctx.store.save.bind(ctx.store);
+  let full = false;
+  ctx.store.save = async (s) => (full ? Promise.reject(new Error("disk full")) : save(s));
+  const run = ctx.cli.switchAccount.bind(ctx.cli);
+  ctx.cli.switchAccount = async (p, t, o) => {
+    full = true;
+    return run(p, t, o);
+  };
+  await assert.rejects(ctx.coordinator.tick(ctx.agents));
+  full = false;
+  await ctx.coordinator.tick(ctx.agents);
+  assert.equal(ctx.store.saved?.handoffs.codex?.phase, "done");
+});
+test("a settings read that fails before the CLI leaves the handoff waiting", async () => {
+  const ctx = await readyHandoff("agy");
+  ctx.agents.agents = [agent("a1", "antigravity", "running", true)];
+  await ctx.coordinator.tick(ctx.agents); // the automatic agy poll reads the settings too; let it run first
+  ctx.agents.agents = [agent("a1", "antigravity")];
+  ctx.faults.settings = true;
+  await ctx.coordinator.tick(ctx.agents);
+  assert.equal(ctx.coordinator.status().handoffs.agy?.phase, "waiting");
+  assert.equal(ctx.cli.switches.length, 0);
+});

@@ -252,16 +252,10 @@ export class HandoffCoordinator {
   }
 
   /**
-   * Loads persisted state once. A handoff interrupted while the CLI switch ran becomes uncertain. A failed write is
-   * tried again on every later call; the loaded state answers status meanwhile.
+   * Loads persisted state once. A handoff interrupted while the CLI switch ran becomes uncertain. It never writes:
+   * the status RPC calls it outside the queue, and only serial() writes (also what an earlier write failed to).
    */
   init(): Promise<void> {
-    return this.load().then(() => this.flush()).catch(() => undefined);
-  }
-  private async flush() {
-    if (this.unsaved) await this.persist();
-  }
-  private load(): Promise<void> {
     this.ready ??= (async () => {
       let raw: unknown = null;
       let unreadable = false;
@@ -310,6 +304,9 @@ export class HandoffCoordinator {
   private update(h: Handoff, patch: Partial<Handoff>) {
     Object.assign(h, patch, { updatedAt: this.now() });
   }
+  private async flush() {
+    if (this.unsaved) await this.persist();
+  }
   private async persist() {
     this.unsaved = true;
     await this.store.save(this.state);
@@ -318,7 +315,7 @@ export class HandoffCoordinator {
   /** Serialises every state change: single flight per provider and across ticks/requests. */
   private serial<T>(work: () => Promise<T>): Promise<T> {
     // Nothing runs (and so no CLI) before an earlier failed write is on disk.
-    const run = this.chain.then(() => this.load()).then(() => this.flush()).then(work);
+    const run = this.chain.then(() => this.init()).then(() => this.flush()).then(work);
     this.chain = run.catch(() => undefined);
     return run;
   }

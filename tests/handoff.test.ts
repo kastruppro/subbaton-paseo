@@ -1700,3 +1700,26 @@ for (const restartCodexDaemon of [false, true]) {
     assert.equal(/daemon was not restarted/.test(out.result.message), restartCodexDaemon);
   });
 }
+
+// R8: a status poll runs init() outside the queue, so init() must never write.
+test("a status poll during a running write does not start a second write", async () => {
+  const { agents, coordinator, store } = setup();
+  agents.agents = [agent("c1", "codex")];
+  await coordinator.request("codex", target);
+  const save = store.save.bind(store);
+  let writing = 0;
+  let overlapping = 0;
+  let polled = false;
+  store.save = async (state) => {
+    if (writing++) overlapping++;
+    if (!polled) {
+      polled = true;
+      await coordinator.init(); // the status RPC, every 3 s from an open client
+    }
+    await save(state);
+    writing--;
+  };
+  await coordinator.tick(agents);
+  assert.ok(polled);
+  assert.equal(overlapping, 0);
+});

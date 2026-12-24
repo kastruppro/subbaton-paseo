@@ -152,6 +152,13 @@ export function handoffRow(h: Handoff | null | undefined): RowLine | null {
   const alias = h.targetAlias ?? "saved account";
   // A renewal-only handoff (no known target yet) renews candidates; one with a target is a plain switch.
   const renewing = h.provider === "agy" && h.trigger === "automaticSwitch" && h.target === null;
+  // No target and no daemon restart: the switch has happened, only the reload is left.
+  if (h.phase === "waiting" && h.provider === "codex" && h.target === null && !h.restartDaemon)
+    return {
+      kind: "warning", tone: "warning",
+      text: `Switched · ${h.waitingFor === 0 ? "Codex agents are" : h.waitingFor === 1 ? "1 Codex agent is" : `${h.waitingFor} Codex agents are`} waiting to be reloaded`,
+      action: "cancel",
+    };
   if (h.phase === "waiting")
     return {
       kind: "warning", tone: "warning",

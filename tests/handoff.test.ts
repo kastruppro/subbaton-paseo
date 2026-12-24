@@ -1205,6 +1205,58 @@ test("codex daemon restart: a late retry waits for a busy agent instead of givin
   agents.agents[0] = agent("c1", "codex", "running", true);
   assert.equal((await run(600)).phase, "reopening");
 });
+// A failed reload is retried on time also while another agent is still in a long turn.
+const codexOneLongTurn = async () => {
+  const ctx = setup();
+  ctx.agents.agents = [agent("c1", "codex"), agent("c2", "codex", "running", true)];
+  ctx.agents.failReload.add("c1");
+  await ctx.coordinator.request("codex", target);
+  const run = async (seconds: number) => {
+    ctx.advance(seconds);
+    await ctx.coordinator.tick(ctx.agents);
+    return ctx.coordinator.status().handoffs.codex!;
+  };
+  await run(0);
+  const tries = () => ctx.logs.filter((l) => /reload started agent=c1/.test(l)).length;
+  return { ...ctx, run, tries };
+};
+test("codex: a failed reload is retried for one hour while another agent is still in a turn", async () => {
+  const { agents, run, tries } = await codexOneLongTurn();
+  await run(299);
+  assert.equal(tries(), 1, "not before 5 minutes");
+  await run(1);
+  assert.equal(tries(), 2);
+  for (let i = 0; i < 20; i++) await run(300);
+  assert.equal(tries(), 12, "one hour after the first failure");
+  agents.agents[1] = agent("c2", "codex");
+  assert.equal((await run(5)).code, "reopenFailed");
+  assert.deepEqual(agents.reloads, ["c2"], "an agent that never failed is waited for without a deadline");
+});
+test("codex: an agent that first fails after another's hour still gets its own retries", async () => {
+  const { agents, run } = await codexOneLongTurn();
+  for (let i = 0; i < 20; i++) await run(300);
+  agents.failReload.add("c2");
+  agents.agents[1] = agent("c2", "codex");
+  assert.equal((await run(5)).code, "reopenFailed");
+  agents.failReload.clear();
+  assert.equal((await run(300)).phase, "done");
+});
+test("codex daemon restart: a failed agent left at the idle deadline ends as failed, with Reopen offered", async () => {
+  const { agents, coordinator, advance } = setup({ restartCodexDaemon: true, idleWaitMinutes: 1 });
+  agents.agents = [agent("c1", "codex"), agent("c2", "codex")];
+  const reload = agents.reload.bind(agents);
+  agents.reload = async (id) => {
+    if (id !== "c1") return reload(id);
+    agents.agents[1] = agent("c2", "codex", "running", true); // a turn starts while c1's reload fails
+    throw new Error("reload failed");
+  };
+  await coordinator.request("codex", target);
+  await coordinator.tick(agents);
+  advance(61);
+  await coordinator.tick(agents);
+  assert.equal(coordinator.status().handoffs.codex?.phase, "failed");
+  assert.equal((await coordinator.control("codex", "reopen")).result.outcome, "success");
+});
 test("log: a superseded reopening handoff is logged", async () => {
   const { cli, agents, coordinator, advance, logs } = setup();
   cli.events_ = [];

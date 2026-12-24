@@ -204,6 +204,9 @@ export class HandoffCoordinator {
   /** When each ended handoff's agents were last checked for archiving (memory only, so a restart looks at once). */
   private lastGoneLook = new Map<string, number>();
   private agyRetryAt = -Infinity;
+  /** Agents (`<handoff>|<agent>`) whose reload has failed, and when each handoff's current failed ones began to wait (memory only). */
+  private failedBefore = new Set<string>();
+  private failedFrom = new Map<string, number>();
   /** No renewal-only agy run before this time (Unix seconds); set after a stoppedNoSwitch. */
   private agyRenewHoldUntil = -Infinity;
   private lastDaemonAttempt = -Infinity;
@@ -285,6 +288,8 @@ export class HandoffCoordinator {
       }
       for (const provider of handoffProviders) {
         const h = this.state.handoffs[provider];
+        // After a restart an agent that was already tried keeps the hour it has.
+        if (h) for (const id of h.phase === "failed" ? h.affected : h.failedReopen) this.failedBefore.add(`${h.id}|${id}`);
         if (h?.phase === "switching") {
           this.update(h, {
             phase: "uncertain",
@@ -506,6 +511,14 @@ export class HandoffCoordinator {
     const deadline = await this.settings().then((s) => this.now() + s.idleWaitMinutes * 60, () => h.deadline);
     this.lastGoneLook.delete(h.id);
     this.update(h, { phase: "reopening", failedReopen: [], deadline, code: "reopenRetry", message: "Trying again to reopen the agents that were not reopened." });
+  }
+  /** An agent's first failure starts the hour; its retries do not. */
+  private reloadFailed(h: Handoff, id: string) {
+    const agent = `${h.id}|${id}`;
+    if (h.failedSince === undefined || !this.failedBefore.has(agent)) h.failedSince = this.now();
+    this.failedBefore.add(agent);
+    if (h.failedReopen.length === 0) this.failedFrom.set(h.id, this.now());
+    h.failedReopen.push(id);
   }
   /** Unknown (also a deleted agent, or a failed read) is not archived. */
   private async archived(agents: AgentPort, id: string): Promise<boolean> {
@@ -941,6 +954,8 @@ export class HandoffCoordinator {
     const logKey = shortKey(h.switchKey ?? h.id);
     const stat = this.stats.get(h.id) ?? { closed: 0, byRecovery: 0 };
     this.stats.set(h.id, stat);
+    // While others are still waited for, the failed ones are retried here; a finished handoff retries in retryReopen.
+    if (h.failedReopen.length && !this.retriesOver(h) && this.now() - (this.failedFrom.get(h.id) ?? -Infinity) >= REOPEN_RETRY_SECONDS) h.failedReopen = [];
     for (const id of [...h.affected]) {
       if (h.reopened.includes(id) || h.failedReopen.includes(id)) continue;
       // Review M1: read this agent's state immediately before its reload; earlier reloads take time.
@@ -950,7 +965,7 @@ export class HandoffCoordinator {
           this.forget(h, [id]);
           this.say(`reload skipped agent=${shortId(id)} reason=agent archived key=${logKey}`);
         } else {
-          h.failedReopen.push(id);
+          this.reloadFailed(h, id);
           this.say(`reload failed agent=${shortId(id)} reason=agent not listed key=${logKey}`);
         }
         continue;
@@ -987,7 +1002,7 @@ export class HandoffCoordinator {
         this.say(`reload finished agent=${shortId(id)} key=${logKey}`);
       } catch {
         if (key !== null) this.ledger.finish(key, id, false);
-        h.failedReopen.push(id);
+        this.reloadFailed(h, id);
         this.say(`reload failed agent=${shortId(id)} key=${logKey}`);
       }
     }
@@ -1004,8 +1019,10 @@ export class HandoffCoordinator {
       if (!perAgent && this.now() > h.deadline) {
         finished(`, ${waiting} still running after the wait, not reloaded`);
         this.stats.delete(h.id);
+        // An agent that failed and is still on the old login keeps Reopen offered.
+        const unreloaded = h.affected.some((id) => !h.reopened.includes(id) && this.failedBefore.has(`${h.id}|${id}`));
         this.update(h, {
-          phase: "done",
+          phase: unreloaded ? "failed" : "done",
           waitingFor: 0,
           code: "reopenTimeout",
           message: `Reopened ${h.reopened.length}; ${waiting} stayed busy until the wait ended and keep their current session. Reload them from Paseo when idle.`,

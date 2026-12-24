@@ -301,6 +301,11 @@ export class LimitedAgentRecovery {
     const info = await withTimeout(this.accountUsage?.(account) ?? Promise.resolve(null), this.timeoutMs).catch(() => null);
     return info?.activatedAt ?? (this.pending?.accountId === account ? this.pending.since : undefined);
   }
+  /** The limits that belong to a newly active account: those that came in since the old one was last seen active. */
+  private async limitsSinceChange(active: string, burst: Report[], seen: number) {
+    const since = await this.activationOf(active);
+    return { since, reports: burst.filter((r) => r.at > seen && (since === undefined || r.at >= since)) };
+  }
   private async runRecheck(recheck: LimitRecheck) {
     try {
       await new Promise((resolve) => setTimeout(resolve, this.recheckCollectMs));
@@ -317,24 +322,26 @@ export class LimitedAgentRecovery {
       let seen = started;
       let flagSupported = true;
       let busyLogged = false;
+      // The series is over its time and only goes on for a new account.
+      let expired = false;
       while (!this.stopped) {
         const active = await this.currentAccount().catch(() => null);
         if (this.stopped) return;
         if (active === account) seen = this.now();
         else if (active) {
           // Limits since the change belong to the new account: the old series ends and theirs starts.
-          const since = await this.activationOf(active);
+          const { since, reports } = await this.limitsSinceChange(active, burst, seen);
           if (this.stopped) return;
-          const newer = burst.filter((r) => r.at > seen && (since === undefined || r.at >= since));
-          if (newer.length) {
-            burst.splice(0, burst.length, ...newer);
+          if (reports.length) {
+            burst.splice(0, burst.length, ...reports);
             account = active;
             activatedAt = since;
             started = seen = this.now();
-            busyLogged = false;
+            busyLogged = expired = false;
             this.say(`recheck started provider=codex account=${short(account)} reason=limit after an account change`);
           }
         }
+        if (expired) return;
         const sent = burst.length;
         const kinds = burst.map((facts) => this.classify(facts, activatedAt));
         // One current or unknown agent is enough; agents known to run on an old login never count.
@@ -373,8 +380,13 @@ export class LimitedAgentRecovery {
           const now = await this.currentAccount().catch(() => null);
           const missed = (now !== null && now !== account) || (!report && late.some((facts) => this.classify(facts, activatedAt) !== "old"));
           if (!missed) return;
-        } else if (this.now() - started >= recheckBusyMaxSeconds) return void this.say("recheck gave up reason=busy");
-        else if (!busyLogged) {
+        } else if (this.now() - started + this.recheckRetryMs / 1000 > recheckBusyMaxSeconds) {
+          // No further launch for this account, but a limit already reported for a new one is not dropped with it.
+          this.say("recheck gave up reason=busy");
+          const now = await this.currentAccount().catch(() => null);
+          if (this.stopped || !now || now === account || !(await this.limitsSinceChange(now, burst, seen)).reports.length) return;
+          expired = true;
+        } else if (!busyLogged) {
           busyLogged = true;
           this.say(`recheck busy, retrying every ${this.recheckRetryMs / 1000} s for up to ${recheckBusyMaxSeconds / 60} min`);
         }

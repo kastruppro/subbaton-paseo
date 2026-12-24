@@ -72,6 +72,8 @@ export const autoSummarySchema = z.object({
   paused: z.boolean(),
   pauseReason: text.nullable().default(null),
   pausedAt: time.default(null),
+  /** When a flapping pause ends by itself; only a CLI that does that reports it. */
+  resumesAt: time.default(null).catch(null),
   pauseId: z.preprocess((v) => (argvIdentifier.safeParse(v).success ? v : null), argvIdentifier.nullable()).default(null),
   lastAutomaticSwitchAt: time.default(null),
   recentAutomaticSwitches: z.number().int().min(0).max(10000).default(0),

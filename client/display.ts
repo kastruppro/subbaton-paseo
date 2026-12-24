@@ -158,7 +158,7 @@ export function paceFraction(
     return null;
   return Math.max(0, Math.min(1, (now - (reset - length)) / length));
 }
-function clockTime(date: Date) {
+export function clockTime(date: Date) {
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 export function relativeReset(

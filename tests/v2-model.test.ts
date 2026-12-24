@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { statusSchema, displaySchema, type Window, type Account } from "../shared/contracts.js";
 import { status } from "./fixtures.js";
+import { clockTime } from "../client/display.js";
 import { paidCarriesOn } from "../client/paid-model.js";
 import {
   footerGrid,
@@ -448,4 +449,10 @@ test("footer: an observed usage limit makes the cell danger and the spoken text 
   const full = footerCell({ provider: "codex", windowId: "seven_day", window: win("seven_day", { usedPercent: 100, resetsAt: 4_000_000_000 }), account: acct({ windows: exhausted, limitObservedAt: 990, paidUsage: credits() }) }, opts);
   assert.match(footerSpeech("codex", full), /exhausted, usage limit hit/);
   assert.doesNotMatch(footerSpeech("codex", full), /running on credits/);
+});
+
+test("a flapping pause with a resume time from the CLI says when it resumes", () => {
+  const at = 1_800_000_000;
+  const parsed = statusSchema.parse({ ...status, providers: [{ ...status.providers[0], auto: { enabled: true, paused: true, pauseReason: "flapping", resumesAt: at } }] });
+  assert.equal(autoLines("claude", parsed.providers[0])[0]!.text, `Automatic switching paused (flapping), resumes by itself at ${clockTime(new Date(at * 1000))}`);
 });

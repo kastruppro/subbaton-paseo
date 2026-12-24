@@ -7,7 +7,7 @@ import type {
 import type { StrategyPreview } from "../shared/contracts.js";
 import type { Handoff } from "../shared/handoff.js";
 import { activePhases } from "../shared/handoff.js";
-import { accountTone, lastRead, liveWindows, providerLabel, severity, shortWarning, windowPresentation } from "./display.js";
+import { accountTone, clockTime, lastRead, liveWindows, providerLabel, severity, shortWarning, windowPresentation } from "./display.js";
 import { attentionLine, paidCarriesOn, paidUsageLines, type PaidLine } from "./paid-model.js";
 
 const groupName = (id: string) =>
@@ -209,7 +209,7 @@ export function autoLines(
   if (auto?.paused)
     lines.push({
       kind: "warning", tone: "warning",
-      text: `Automatic switching paused${auto.pauseReason ? ` (${auto.pauseReason})` : ""}`,
+      text: `Automatic switching paused${auto.pauseReason ? ` (${auto.pauseReason})` : ""}${auto.resumesAt ? `, resumes by itself at ${clockTime(new Date(auto.resumesAt * 1000))}` : ""}`,
     });
   if (provider === "codex" && status?.daemonRestartPending === true)
     lines.push({ kind: "warning", tone: "warning", text: "Restart pending, waits for idle" });

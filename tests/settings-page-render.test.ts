@@ -4,6 +4,7 @@ import { normalizeDocument, normalizeSection } from "../server/settings.js";
 import { settingsDocument, claudeSection } from "./settings-fixtures.js";
 import { loadRenderer } from "./render/load.js";
 import { settingsSections, providerFieldsBySection } from "../client/settings-sections.js";
+import { clockTime } from "../client/display.js";
 import { providerGroups } from "../client/settings-model.js";
 
 const extra = (path: string, type = "boolean") => ({
@@ -103,11 +104,12 @@ test("the limited-agent hint says continuation needs no daemon restart", () => {
   assert.ok(!text.includes("nothing is continued"));
 });
 
-test("only a flapping pause says it resumes by itself", async () => {
-  const note = "It resumes by itself within an hour.";
-  assert.ok(decode(html).includes(note));
-  const raw = claude() as unknown as { auto: { pauseReason: string } };
-  raw.auto.pauseReason = "uncertain";
-  const other = decode((await loadRenderer())(normalizeDocument(settingsDocument(raw))));
-  assert.ok(other.includes("Reason: uncertain") && !other.includes(note));
+test("the pause card says when it resumes only when the CLI says so", async () => {
+  const note = "It resumes by itself";
+  assert.ok(!decode(html).includes(note), "an older CLI reports no resume time and never resumes by itself");
+  const at = 1_800_000_000;
+  const raw = claude() as unknown as { auto: { resumesAt?: number } };
+  raw.auto.resumesAt = at;
+  const withTime = decode((await loadRenderer())(normalizeDocument(settingsDocument(raw))));
+  assert.ok(withTime.includes(`${note} at ${clockTime(new Date(at * 1000))}.`), "the CLI's resume time is shown");
 });

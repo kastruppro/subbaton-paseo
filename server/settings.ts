@@ -178,7 +178,7 @@ export function normalizeSection(
       .filter((name): name is (typeof actionNames)[number] =>
         (actionNames as readonly string[]).includes(name),
       ),
-    auto: auto.success ? auto.data : { paused: false, pauseReason: null, pausedAt: null, lastAutomaticSwitchAt: null, recentAutomaticSwitches: 0, flapLimit: null },
+    auto: auto.success ? auto.data : { paused: false, pauseReason: null, pausedAt: null, resumesAt: null, lastAutomaticSwitchAt: null, recentAutomaticSwitches: 0, flapLimit: null },
   });
   if (!result.success) throw new InvalidSection();
   return result.data;

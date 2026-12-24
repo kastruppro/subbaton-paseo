@@ -53,7 +53,7 @@ import {
   type Draft,
   type FieldView,
 } from "./settings-model.js";
-import { keyboardFocus, providerLabel, relativeAge, timestamp } from "./display.js";
+import { clockTime, keyboardFocus, providerLabel, relativeAge, timestamp } from "./display.js";
 import { HandoffSection } from "./handoff-section.js";
 import { DisplaySection, CliSection } from "./settings.js";
 import { PageSection, SubSection } from "./page-section.js";
@@ -823,7 +823,7 @@ export function ControlScreen(props: PluginSurfaceProps) {
         <SettingsCard>
           <SettingsAction
             label="Automatic switching paused"
-            hint={`Reason: ${humanize(section.auto.pauseReason ?? "unknown")}${section.auto.pausedAt ? `, ${relativeAge(section.auto.pausedAt)}` : ""}.${section.auto.pauseReason === "flapping" ? " It resumes by itself within an hour." : ""}`}
+            hint={`Reason: ${humanize(section.auto.pauseReason ?? "unknown")}${section.auto.pausedAt ? `, ${relativeAge(section.auto.pausedAt)}` : ""}.${section.auto.resumesAt ? ` It resumes by itself at ${clockTime(new Date(section.auto.resumesAt * 1000))}.` : ""}`}
             actionLabel="Resume"
             disabled={busy || !section.actions.includes("resumeAuto") || !section.auto.pauseId || changes.length > 0}
             onPress={() =>

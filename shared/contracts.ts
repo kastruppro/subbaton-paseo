@@ -214,7 +214,8 @@ export const refreshRpc = defineRpc({
     .array(
       z.object({ provider: providerSchema.nullable(), result: actionSchema }),
     )
-    .max(3),
+    // One row per provider and one without a provider, for the accounts that were not read.
+    .max(4),
 });
 export const hostSettings = defineSettings({
   id: "host",

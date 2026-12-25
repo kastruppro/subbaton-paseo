@@ -51,7 +51,7 @@ function summarizeRefresh(outcomes: { alias: string; result: ActionResult }[]): 
       : {
           outcome: "success",
           code: "usageRead",
-          message: `Read ${outcomes.length - info.length} of ${outcomes.length} accounts; nothing new for ${info.slice(0, 3).map((o) => o.alias).join(", ")} (login needs the official client).`.replace(/Read (\d+) of \d+ accounts/, "Read $1 accounts"),
+          message: `Read ${outcomes.length - info.length} of ${outcomes.length} accounts; nothing new for ${info.slice(0, 3).map((o) => o.alias).join(", ")} (login needs the official client).`.replace(/Read (\d+) of \d+ accounts/, "Read $1 accounts").slice(0, 500),
         };
   const rank = { error: 3, uncertain: 2, unchanged: 1, success: 0 } as const;
   const worst = bad.reduce((a, b) => (rank[b.result.outcome] > rank[a.result.outcome] ? b : a));

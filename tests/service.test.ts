@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { SubBatonService, type CliExecutor } from "../server/service.js";
+import { refreshRpc } from "../shared/contracts.js";
 import { status, setup, accountId } from "./fixtures.js";
 test("status cache coalesces requests and expires without provider calls", async () => {
   const { cli, service, advance } = setup();
@@ -338,4 +339,25 @@ test("refresh-all within 40 seconds reads every account and adds no line", async
   const results = await service.refresh();
   assert.equal(usageCalls(cli).length, 3);
   assert.ok(results.every((r) => r.provider !== null));
+});
+// The client throws away an answer that does not pass the RPC contract, so every answer must pass it.
+test("refresh-all with three providers and an account left unread passes the RPC contract", async () => {
+  const { cli, service, advance } = scripted();
+  const agy = { ...status.providers[0], provider: "agy", accounts: [acc(idD, "a1", { active: true }), acc("55555555-5555-4555-8555-555555555555", "a2")] };
+  const codex = { ...status.providers[0], provider: "codex", accounts: [acc(idC, "x1", { active: true })] };
+  cli.on(["status"], okReply({ ...status, providers: [multi.providers[0], codex, agy] }));
+  cli.on((argv) => argv.includes("usage"), () => {
+    advance(15_000);
+    return okReply({ status: "ok" });
+  });
+  const results = await service.refresh();
+  assert.deepEqual(results.map((r) => r.provider), ["claude", "codex", "agy", null]);
+  assert.deepEqual(refreshRpc.output.parse(results), results);
+});
+test("refresh-all cuts the line about long account names to what the RPC contract allows", async () => {
+  const { cli, service } = scripted();
+  const codex = { ...status.providers[0], provider: "codex", accounts: [idB, idC, idD].map((id, i) => acc(id, `${i}${"x".repeat(200)}`)) };
+  cli.on(["status"], okReply({ ...status, providers: [codex] }));
+  cli.on((argv) => argv.includes("usage"), okReply({ status: "needs-renewal" }));
+  refreshRpc.output.parse(await service.refresh());
 });

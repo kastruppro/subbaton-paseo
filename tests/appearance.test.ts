@@ -159,3 +159,9 @@ test("the line for accounts that were not read does not replace that provider's 
   );
   assert.equal(notices.claude, "Read 0 of 1 accounts. 1 account was not read.");
 });
+test("Refresh usage clears every old line first and always says when no answer came", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const source = await readFile(new URL("../client/views.tsx", import.meta.url), "utf8");
+  assert.match(source, /setNotices\(\(previous\) => \(requested \? \{ \.\.\.previous, \[requested\]: undefined \} : \{\}\)\);/);
+  assert.match(source, /\} catch \{\s*setNotices\(\(previous\) => connectionLost\(previous, requested\)\);\s*\} finally \{/);
+});

@@ -991,7 +991,8 @@ function PopoverContent(
   ) {
     if (busy) return;
     setBusy(true);
-    if (requested) setNotices((previous) => ({ ...previous, [requested]: undefined }));
+    // "Refresh usage" answers only for the providers it reached, so it starts with no old lines at all.
+    setNotices((previous) => (requested ? { ...previous, [requested]: undefined } : {}));
     try {
       const value = await action();
       const rows = Array.isArray(value) ? value : [{ provider: requested, result: value }];

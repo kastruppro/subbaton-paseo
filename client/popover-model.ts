@@ -167,6 +167,8 @@ export function handoffRow(h: Handoff | null | undefined): RowLine | null {
     };
   if (h.phase === "switching" && renewing)
     return { kind: "warning", tone: "warning", text: "Renewing agy accounts and switching…" };
+  if (h.phase === "reopening" && h.stopNotHeld)
+    return { kind: "warning", tone: "warning", text: `Switch to ${alias} failed · reopening agents`, action: "cancel" };
   if (active.includes(h.phase))
     return {
       kind: "warning", tone: "warning",
@@ -183,7 +185,7 @@ export function handoffRow(h: Handoff | null | undefined): RowLine | null {
     return {
       kind: "danger", tone: "danger",
       // The reopen codes are set after the switch itself was done with.
-      text: h.phase === "failed" && h.code?.startsWith("reopen") ? "Some agents were not reopened" : `Switch to ${alias} ${h.phase === "expired" ? "expired" : "failed"}`,
+      text: h.phase === "failed" && h.code?.startsWith("reopen") ? (h.stopNotHeld ? `Switch to ${alias} failed · some agents were not reopened` : "Some agents were not reopened") : `Switch to ${alias} ${h.phase === "expired" ? "expired" : "failed"}`,
       action: "details",
     };
   return null;

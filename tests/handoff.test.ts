@@ -2025,3 +2025,158 @@ test("agy: a handoff that ends again is checked right away", async () => {
   await coordinator.tick(agents);
   assert.equal(reads.total, before + 1);
 });
+
+// Owner rule 2026-12-25: an agy stop that did not hold, with no login written, reopens the agents by itself.
+const notSwitched = /^The switch did not happen: agy did not stop, and the login is unchanged\. /;
+const notHeld = (retryAt?: number): SwitchOutcome => ({ kind: "stopNotHeld", code: "stopFailed", message: "Some agy sessions did not stop.", ...(retryAt === undefined ? {} : { retryAt }) });
+const assertNotSwitched = (h: { message: string; phase: string }) => {
+  assert.match(h.message, notSwitched);
+  assert.doesNotMatch(h.message, /Done|Switch verified/);
+  assert.notEqual(h.phase, "done");
+};
+const agyPair = () => {
+  const ctx = setup();
+  ctx.agents.agents = [agent("a1", "antigravity"), agent("a2", "antigravity")];
+  ctx.cli.processes = [proc(11), proc(12)];
+  const run = async (seconds: number, coordinator = ctx.coordinator) => {
+    ctx.advance(seconds);
+    await coordinator.tick(ctx.agents);
+    return coordinator.status().handoffs.agy!;
+  };
+  return { ...ctx, run };
+};
+/** A plugin restart: a new coordinator on the saved state, with the same clock. */
+const restarted = (ctx: ReturnType<typeof agyPair>, state: unknown = ctx.store.saved) => {
+  const store = new MemoryStore(structuredClone(state));
+  const clock = () => (ctx.coordinator as unknown as { now: () => number }).now();
+  const coordinator = new HandoffCoordinator(ctx.cli, store, async () => ({ reloadCodexAfterAutomaticSwitch: true, restartCodexDaemon: false, closeAgyForAutomaticSwitch: true, idleWaitMinutes: 30, resumeLimitedCodexAgents: true }), clock, () => "r1", { paseoAnchor: paseoPid, log: () => undefined });
+  return { coordinator, store };
+};
+
+test("agy manual: a stop that did not hold reopens the agents, says the switch did not happen and never repeats", async () => {
+  const { cli, agents, coordinator, run } = agyPair();
+  cli.outcome = notHeld();
+  await coordinator.request("agy", target);
+  const h = await run(0);
+  assert.deepEqual(agents.reloads, ["a1", "a2"]);
+  assert.equal(h.phase, "failed");
+  assert.equal(h.code, "stopFailed");
+  assert.equal(h.stopNotHeld, true);
+  assert.equal(h.message, "The switch did not happen: agy did not stop, and the login is unchanged. Reopened 2 agents.");
+  for (let i = 0; i < 5; i++) await run(300);
+  assert.equal(cli.switches.length, 1);
+  assert.deepEqual(agents.reloads, ["a1", "a2"]);
+  assert.equal((await coordinator.control("agy", "reopen")).result.code, "nothingToReopen");
+  assert.equal((await coordinator.request("agy", target)).result.outcome, "success", "nothing is left closed, so nothing blocks");
+});
+
+test("agy automatic: a stop that did not hold reopens the agents; no new handoff before retryAt, then agents go on", async () => {
+  const { cli, agents, run } = agyPair();
+  cli.plan = { ok: true, blockedOnlyByProcesses: true, target };
+  cli.autoOutcome = notHeld(1000 + 61 + 900);
+  const first = await run(61);
+  assert.deepEqual(agents.reloads, ["a1", "a2"]);
+  assertNotSwitched(first);
+  const reads = cli.planReads;
+  assert.equal((await run(899)).id, first.id);
+  assert.equal(cli.planReads, reads, "no plan read before retryAt");
+  cli.autoOutcome = { kind: "switched", code: "switched", message: "Switched." };
+  const next = await run(2);
+  assert.notEqual(next.id, first.id);
+  assert.equal(next.phase, "done");
+  assert.equal(next.stopNotHeld, undefined);
+  assert.equal(cli.autoRuns.length, 2);
+});
+
+test("agy automatic: without a retryAt the plugin holds for the CLI's 15 minutes itself", async () => {
+  const { cli, run } = agyPair();
+  cli.plan = { ok: true, blockedOnlyByProcesses: true, target };
+  cli.autoOutcome = notHeld();
+  await run(61);
+  await run(899);
+  assert.equal(cli.autoRuns.length, 1);
+  await run(2);
+  assert.equal(cli.autoRuns.length, 2);
+});
+
+test("agy stop not held: a plugin restart during the reopening finishes it and keeps the message and the hold", async () => {
+  const ctx = agyPair();
+  ctx.cli.plan = { ok: true, blockedOnlyByProcesses: true, target };
+  ctx.cli.autoOutcome = notHeld(1000 + 61 + 900);
+  // What is on disk when the first agent is being reopened.
+  let during: HandoffState | null = null;
+  const reload = ctx.agents.reload.bind(ctx.agents);
+  ctx.agents.reload = async (id) => {
+    during ??= structuredClone(ctx.store.saved);
+    return reload(id);
+  };
+  await ctx.run(61);
+  ctx.agents.reloads = [];
+  const { coordinator } = restarted(ctx, during);
+  const h = await ctx.run(1, coordinator);
+  assert.deepEqual(ctx.agents.reloads, ["a1", "a2"]);
+  assertNotSwitched(h);
+  assert.equal(h.code, "stopFailed");
+  await ctx.run(600, coordinator);
+  assert.equal(ctx.cli.autoRuns.length, 1, "the hold survives the restart");
+  await ctx.run(400, coordinator);
+  assert.equal(ctx.cli.autoRuns.length, 2);
+});
+
+test("agy stop not held: a failed reload is retried like after a switch and stays 'not switched' through a restart", async () => {
+  const ctx = agyPair();
+  ctx.cli.outcome = notHeld();
+  ctx.agents.failReload.add("a2");
+  await ctx.coordinator.request("agy", target);
+  const failed = await ctx.run(0);
+  assert.equal(failed.code, "reopenFailed");
+  assertNotSwitched(failed);
+  assert.equal((await ctx.coordinator.request("agy", target)).result.code, "agentsStillClosed");
+  const { coordinator } = restarted(ctx);
+  assertNotSwitched(await ctx.run(200, coordinator));
+  assert.deepEqual(ctx.agents.reloads, ["a1"], "not before 5 minutes");
+  ctx.agents.failReload.clear();
+  const h = await ctx.run(101, coordinator);
+  assert.deepEqual(ctx.agents.reloads, ["a1", "a2"]);
+  assertNotSwitched(h);
+  assert.equal(h.code, "stopFailed");
+  assert.equal(ctx.cli.switches.length, 1);
+});
+
+test("agy stop not held: an archived agent, a cancel and a missing agent API never turn it into done", async () => {
+  const archived = agyPair();
+  archived.cli.outcome = notHeld();
+  archived.agents.failReload.add("a2");
+  await archived.coordinator.request("agy", target);
+  await archived.run(0);
+  archived.agents.archived.add("a2");
+  archived.agents.agents = [agent("a1", "antigravity")];
+  const gone = await archived.run(61);
+  assertNotSwitched(gone);
+  assert.equal(gone.code, "stopFailed");
+  assert.match(gone.message, /Reopened 1 agent; 1 agent is archived/);
+
+  const stuck = agyPair();
+  stuck.cli.outcome = notHeld();
+  const switchAccount = stuck.cli.switchAccount.bind(stuck.cli);
+  let listFails = false;
+  stuck.cli.switchAccount = async (p, t, o) => {
+    listFails = true;
+    return switchAccount(p, t, o);
+  };
+  const list = stuck.agents.list.bind(stuck.agents);
+  stuck.agents.list = async () => (listFails ? Promise.reject(new Error("no api")) : list());
+  await stuck.coordinator.request("agy", target);
+  const waiting = await stuck.run(0);
+  assert.equal(waiting.phase, "reopening");
+  assert.equal(waiting.code, "agentApiUnavailable");
+  assertNotSwitched(waiting);
+  const cancelled = (await stuck.coordinator.control("agy", "cancel")).handoff!;
+  assert.equal(cancelled.code, "reopenCancelled");
+  assertNotSwitched(cancelled);
+  listFails = false;
+  assert.equal((await stuck.coordinator.control("agy", "reopen")).result.outcome, "success");
+  const reopened = await stuck.run(1);
+  assert.deepEqual(stuck.agents.reloads, ["a1", "a2"]);
+  assertNotSwitched(reopened);
+});

@@ -252,6 +252,8 @@ export class SubBatonService {
           // agy: holders may already have been stopped when the switch then failed.
           // stopRefused/stopAttempted:false: refused before any signal, so nothing was closed.
           stopped: value.error?.stopAttempted === true || (value.error?.stopAttempted !== false && code === "stopFailed") || (value.error?.stoppedProcesses?.length ?? 0) > 0,
+          // Only this answer guarantees that the stop did not hold and that no login was written.
+          notHeld: code === "stopFailed" && value.error?.stopAttempted === true,
         } as const;
       }
       if (
@@ -915,7 +917,7 @@ export class SubBatonService {
           return { kind: "notAllowed", code: "processesNotAllowed", message: response.error.message };
         return {
           // busy: the CLI could not get its lock (the poller holds it) and changed nothing, so the handoff waits.
-          kind: stopped ? "stoppedFailed" : response.error.code === "busy" ? "busy" : "refused",
+          kind: provider === "agy" && "notHeld" in response && response.notHeld ? "stopNotHeld" : stopped ? "stoppedFailed" : response.error.code === "busy" ? "busy" : "refused",
           code: response.error.code,
           message: response.error.message,
         };
@@ -991,7 +993,7 @@ export class SubBatonService {
             return { kind: "notAllowed", code: "processesNotAllowed", message: messages.processesNotAllowed! };
           if (reason === "processStopFailed" && result.stopAttempted !== false)
             return {
-              kind: "stoppedFailed",
+              kind: result.stopAttempted === true ? "stopNotHeld" : "stoppedFailed",
               code: "stopFailed",
               message: "Some agy sessions did not stop. Nothing was switched.",
               ...(typeof result.retryAt === "number" && Number.isFinite(result.retryAt) ? { retryAt: result.retryAt } : {}),

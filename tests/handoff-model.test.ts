@@ -37,3 +37,11 @@ test("cancel is offered while waiting and reopening; the confirmation names the 
   assert.match(handoffEffect("codex", "work", true, 5), /daemon is restarted/);
   assert.match(handoffEffect("codex", "work", false, 5), /not restarted/);
 });
+
+test("an agy stop that did not hold never reads as done or as a verified switch", () => {
+  for (const trigger of ["manual", "automaticSwitch"] as const) {
+    const line = handoffLine({ ...base, trigger, phase: "failed", stopNotHeld: true, message: "m" });
+    assert.equal(line, "Failed (to home): m");
+  }
+  assert.equal(handoffLine({ ...base, trigger: "automaticSwitch", target: null, targetAlias: null, phase: "reopening", stopNotHeld: true, message: "m" }), "Reopening agents (automatic switch): m");
+});

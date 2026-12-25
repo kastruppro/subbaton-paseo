@@ -99,7 +99,18 @@ test("agy switch: processesNotAllowed waits, stopRefused closed nothing, stopFai
   assert.equal(refusedStop.kind, "refused");
   assert.equal(refusedStop.code, "stopRefused");
   cli.on(["agy", "switch"], fail("stopFailed", { stopAttempted: true }));
-  assert.equal((await service.handoffSwitch("agy", target, { onlyPids: [11] })).kind, "stoppedFailed");
+  assert.equal((await service.handoffSwitch("agy", target, { onlyPids: [11] })).kind, "stopNotHeld");
+  // Everything else after a stop stays as doubtful as before: the agents are kept closed.
+  for (const [code, extra, kind] of [
+    ["stopFailed", { stoppedProcesses: [{ pid: 11 }] }, "stoppedFailed"],
+    ["conflict", { stopAttempted: true }, "stoppedFailed"],
+    ["processesRunning", { stopAttempted: true }, "stoppedFailed"],
+  ] as const) {
+    cli.on(["agy", "switch"], fail(code, extra));
+    assert.equal((await service.handoffSwitch("agy", target, { onlyPids: [11] })).kind, kind, JSON.stringify([code, extra]));
+  }
+  cli.on(["agy", "switch"], { ...fail("stopFailed", { stopAttempted: true }), code: 2 });
+  assert.equal((await service.handoffSwitch("agy", target, { onlyPids: [11] })).kind, "uncertain");
 });
 
 test("agy auto plan and run-once: fixed argv and every outcome mapped", async () => {
@@ -130,8 +141,11 @@ test("agy auto plan and run-once: fixed argv and every outcome mapped", async ()
   assert.equal((await run(ok({ outcome: "deferred", reason: "processNotAllowed" }))).kind, "notAllowed");
   assert.equal((await run(ok({ outcome: "deferred", reason: "processStopRefused", stopAttempted: false }))).kind, "notRun");
   const failedStop = await run(ok({ outcome: "deferred", reason: "processStopFailed", stopAttempted: true, retryAt: 5000 }));
-  assert.equal(failedStop.kind, "stoppedFailed");
+  assert.equal(failedStop.kind, "stopNotHeld");
   assert.equal(failedStop.retryAt, 5000);
+  assert.equal((await run(ok({ outcome: "deferred", reason: "processStopFailed", retryAt: 5000 }))).kind, "stoppedFailed", "no stopAttempted, no guarantee");
+  // The renewal before a switch stops sessions without setting the CLI's hold: its error keeps the agents closed.
+  assert.equal((await run(fail("stopFailed", { stopAttempted: true }))).kind, "stoppedFailed");
   assert.equal((await run(ok({ outcome: "failed", failure: "needsLogin" }))).kind, "refused");
   assert.equal((await run(ok({ outcome: "failed", failure: "conflict", stoppedProcesses: [{ pid: 11 }] }))).kind, "stoppedFailed");
   assert.equal((await run(ok({ outcome: "revalidated", reason: "targetUnreadable" }))).kind, "notRun");

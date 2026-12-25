@@ -475,3 +475,13 @@ test("a handoff whose reopening did not finish does not call the switch failed",
   }
   assert.equal(handoffRow(handoff({ phase: "failed", code: "stopFailed", target }))!.text, "Switch to Solo failed");
 });
+
+test("an agy stop that did not hold says the switch failed, while reopening and afterwards", () => {
+  const h = { provider: "agy", target: "22222222-2222-4222-8222-222222222222", stopNotHeld: true };
+  const reopening = handoffRow(handoff({ ...h, phase: "reopening", code: "stopFailed" }))!;
+  assert.equal(reopening.text, "Switch to Solo failed · reopening agents");
+  assert.equal(reopening.action, "cancel");
+  assert.equal(handoffRow(handoff({ ...h, phase: "failed", code: "stopFailed" }))!.text, "Switch to Solo failed");
+  for (const code of ["reopenFailed", "reopenTimeout", "reopenCancelled"])
+    assert.equal(handoffRow(handoff({ ...h, phase: "failed", code }))!.text, "Switch to Solo failed · some agents were not reopened", code);
+});

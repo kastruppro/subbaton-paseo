@@ -35,8 +35,12 @@ export interface AgentPort {
   /** Only the limited-agent continuation sends a message (one explicit continuation, never a replay). */
   send?(id: string, text: string): Promise<void>;
 }
-/** notAllowed: an agy process outside the --only-pids list ran, nothing changed. notRun: auto run-once did nothing. */
-export type SwitchKind = "switched" | "unchanged" | "refused" | "notAllowed" | "notRun" | "stoppedFailed" | "stoppedNoSwitch" | "uncertain" | "busy";
+/**
+ * notAllowed: an agy process outside the --only-pids list ran, nothing changed. notRun: auto run-once did nothing.
+ * stopNotHeld: agy did not stop and the CLI guarantees that no login was written. stoppedFailed: anything else that
+ * failed after a stop.
+ */
+export type SwitchKind = "switched" | "unchanged" | "refused" | "notAllowed" | "notRun" | "stoppedFailed" | "stopNotHeld" | "stoppedNoSwitch" | "uncertain" | "busy";
 export interface SwitchOutcome {
   kind: SwitchKind;
   code: string;
@@ -144,6 +148,9 @@ const interactive = (name: string) => interactiveExecutables.has(name.replace(/^
 const reloadable = (provider: HandoffProvider, a: AgentSnapshot) => a.status === "idle" || (provider === "codex" && a.status === "error" && !a.activeTurn);
 /** After agy sessions were stopped for renewal without a switch, no further renewal-only stop for this long. */
 export const AGY_RENEW_HOLD_SECONDS = 30 * 60;
+/** The CLI's own hold after a failed stop, used if its answer names none. */
+const AGY_STOP_HOLD_SECONDS = 15 * 60;
+const NOT_SWITCHED = "The switch did not happen: agy did not stop, and the login is unchanged. ";
 export const handoffLogPrefix = "[subbaton] handoff:";
 const shortId = (id: string) => id.slice(0, 8);
 const shortKey = (key: string) => (key.length > 40 ? key.slice(0, 40) + "…" : key);
@@ -203,7 +210,6 @@ export class HandoffCoordinator {
   private lastAgyPlan = -Infinity;
   /** When each ended handoff's agents were last checked for archiving (memory only, so a restart looks at once). */
   private lastGoneLook = new Map<string, number>();
-  private agyRetryAt = -Infinity;
   /** Agents (`<handoff>|<agent>`) whose reload has failed, and when each handoff's current failed ones began to wait (memory only). */
   private failedBefore = new Set<string>();
   private failedFrom = new Map<string, number>();
@@ -309,6 +315,12 @@ export class HandoffCoordinator {
     return this.ready;
   }
   private update(h: Handoff, patch: Partial<Handoff>) {
+    // A stop that did not hold switched nothing: however the reopening goes, it says so and is never "done".
+    if (h.stopNotHeld) {
+      if (patch.phase === "done") patch.phase = "failed";
+      if (patch.code === "completed") patch.code = "stopFailed";
+      if (patch.message !== undefined) patch.message = NOT_SWITCHED + patch.message;
+    }
     Object.assign(h, patch, { updatedAt: this.now() });
   }
   private async flush() {
@@ -547,7 +559,7 @@ export class HandoffCoordinator {
     if (gone.length === pending.length) {
       // Only a reopen problem is solved by this; a failed or uncertain switch stays visible as such.
       if (h.phase === "failed" && ["reopenFailed", "reopenTimeout", "reopenCancelled"].includes(h.code ?? ""))
-        this.update(h, { phase: "done", code: "completed", message: `Done. Reopened ${agentCount(h.reopened.length)}; ${goneNote(h.gone!)}` });
+        this.update(h, { phase: "done", code: "completed", message: `${h.stopNotHeld ? "" : "Done. "}Reopened ${agentCount(h.reopened.length)}; ${goneNote(h.gone!)}` });
       else
         this.update(h, { message: `${h.phase === "uncertain" ? "The switch result is unknown" : "The switch failed"}; check the login with the SubBaton CLI on the Mac. The closed agents are archived, so there is nothing to reopen.` });
     }
@@ -654,14 +666,14 @@ export class HandoffCoordinator {
    * switch, run it with --stop-agy limited to Paseo's own idle sessions, then reopen them.
    */
   private async pollAgyAuto() {
-    if (this.now() - this.lastAgyPlan < 60 || this.now() < this.agyRetryAt || !terminal(this.state.handoffs.agy) || this.agyStillClosed(this.state.handoffs.agy)) return;
+    if (this.now() - this.lastAgyPlan < 60 || this.now() < (this.state.agyRetryAt ?? -Infinity) || !terminal(this.state.handoffs.agy) || this.agyStillClosed(this.state.handoffs.agy)) return;
     const settings = await this.settings();
     if (!settings.closeAgyForAutomaticSwitch) return;
     this.lastAgyPlan = this.now();
     const plan = await this.cli.agyAutoPlan();
     // A renewal-only trigger has no known target yet (the final plan decides after the renewal).
     if (!plan.ok || !plan.blockedOnlyByProcesses) return;
-    // After a stoppedNoSwitch, renewal-only runs wait (like agyRetryAt, in memory); a plan with a real target may still switch.
+    // After a stoppedNoSwitch, renewal-only runs wait (in memory); a plan with a real target may still switch.
     if (plan.renewalOnly && this.now() < this.agyRenewHoldUntil) {
       this.sayOnce(`hold|${Math.floor(this.agyRenewHoldUntil)}`, `agy renewal-only plan skipped, held until the 30 minute hold after the last stoppedNoSwitch ends`);
       return;
@@ -882,7 +894,7 @@ export class HandoffCoordinator {
       await this.persist().catch(() => undefined);
     }
     const daemonOutcome = out.daemonOutcome ?? null;
-    if (out.retryAt !== undefined) this.agyRetryAt = out.retryAt;
+    if (out.retryAt !== undefined) this.state.agyRetryAt = out.retryAt;
     switch (out.kind) {
       case "busy":
         this.update(h, { phase: "waiting", affected: [], code: out.code, message: out.message });
@@ -929,6 +941,21 @@ export class HandoffCoordinator {
         });
         return;
       }
+      case "stopNotHeld":
+        // Owner rule: the agents are reopened by themselves, exactly as after a stoppedNoSwitch.
+        if (h.trigger === "automaticSwitch" && out.retryAt === undefined) this.state.agyRetryAt = this.now() + AGY_STOP_HOLD_SECONDS;
+        h.stopNotHeld = true;
+        this.say(`agy stopNotHeld: agy did not stop and no login was written, ${affected.length} idle ${affected.length === 1 ? "agent is" : "agents are"} reopened`);
+        this.update(h, {
+          phase: affected.length > 0 ? "reopening" : "done",
+          deadline: this.now() + reopenSeconds,
+          daemonOutcome,
+          code: "stopFailed",
+          message: affected.length > 0 ? "Reopening agents with their saved conversations." : "No Paseo agents needed reopening.",
+        });
+        // Saved before the first reload, so a restart goes on reopening. If this write fails, a restart keeps them closed.
+        await this.persist().catch(() => undefined);
+        return;
       case "refused":
         // Review L4: nothing was closed, so there is nothing to reopen.
         this.update(h, { phase: "failed", affected: [], daemonOutcome, code: out.code, message: `${out.message} No agents were closed.` });
@@ -1039,7 +1066,9 @@ export class HandoffCoordinator {
     const failed = h.failedReopen.length;
     finished();
     this.stats.delete(h.id);
-    const done = this.noSwitch.has(h.id)
+    const done = h.stopNotHeld
+      ? `Reopened ${agentCount(h.reopened.length)}.`
+      : this.noSwitch.has(h.id)
       ? `Done. Reopened ${agentCount(h.reopened.length)}; no switch was needed.${this.noSwitch.get(h.id) ? MANUAL_RESUME_NOTE : ""}`
       : `Done. Reopened ${agentCount(h.reopened.length)} with the new login.`;
     this.update(h, {

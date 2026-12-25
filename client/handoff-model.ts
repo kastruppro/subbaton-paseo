@@ -16,8 +16,10 @@ const phaseLabel: Record<Handoff["phase"], string> = {
 };
 /** One readable line for the popover/settings: phase, target and the coordinator's message. */
 export function handoffLine(h: Handoff): string {
-  const target =
-    h.trigger === "automaticSwitch"
+  // Nothing was switched after a stop that did not hold, so it is never called a verified switch.
+  const target = h.stopNotHeld
+    ? h.target ? `to ${h.targetAlias ?? "saved account"}` : "automatic switch"
+    : h.trigger === "automaticSwitch"
       ? h.target ? `verified switch to ${h.targetAlias ?? "saved account"}` : "after verified switch"
       : `to ${h.targetAlias ?? "saved account"}`;
   return `${phaseLabel[h.phase]} (${target}): ${h.message}`;

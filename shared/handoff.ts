@@ -49,6 +49,8 @@ export const handoffSchema = z.object({
   /** Affected agents Paseo reports as archived; they are removed from `affected`, so there is nothing to reopen for them. */
   gone: z.number().int().min(0).optional(),
   daemonOutcome: z.string().max(64).nullable().default(null),
+  /** agy: the stop did not hold and no login was written. It stays on the record while the agents are reopened and after. */
+  stopNotHeld: z.boolean().optional(),
   /** Switch identity (`txn:<id>` or `event:<id>`) of the verified switch this handoff follows, when known. */
   switchKey: z.string().max(600).nullable().default(null),
   /** Unix seconds of that switch (its event time), so limits that ended after it are not recovered. */
@@ -66,6 +68,8 @@ export const handoffStateSchema = z.object({
   /** First-start event boundary (legacy files contain their last handled time); identity dedupe handles all later events. */
   eventWatermark: z.number().finite().nullable().default(null),
   handledSwitches: z.array(z.string().max(512)).max(200).default([]),
+  /** The CLI's hold after a failed stop (Unix seconds): no new automatic agy handoff before it, also after a restart. */
+  agyRetryAt: z.number().finite().optional(),
   /** One-time notice, for example after an unreadable state file was set aside. */
   notice: z.object({ code: z.string().max(64), message: z.string().max(1024) }).nullable().default(null),
 });

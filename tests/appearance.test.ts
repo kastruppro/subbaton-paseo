@@ -92,7 +92,7 @@ test("focus ring requires focus-visible, never plain click focus", () => {
   assert.equal(keyboardFocus(123), false);
 });
 
-import { providerNotices } from "../client/display.js";
+import { connectionLost, providerNotices } from "../client/display.js";
 test("refresh failures stay on their provider and successes clear old notices", () => {
   const error = {
     outcome: "error" as const,
@@ -141,4 +141,21 @@ test("handoff section and popover additions use only host theme tokens", async (
     const source = await readFile(new URL(file, import.meta.url), "utf8");
     assert.doesNotMatch(source, /#[0-9a-fA-F]{6}\b|rgba?\(|hsla?\(/, file);
   }
+});
+
+test("a lost connection always leaves a message, also for Refresh usage with no provider", () => {
+  assert.deepEqual(connectionLost({ agy: "old" }, null), { agy: "old", claude: "No answer from SubBaton. The numbers shown may be old." });
+  assert.deepEqual(connectionLost({}, "codex"), { codex: "Connection lost; inspect SubBaton state/recovery before retrying." });
+});
+test("the line for accounts that were not read does not replace that provider's own failure", () => {
+  const error = (message: string) => ({ outcome: "error" as const, code: "x", message });
+  const notices = providerNotices(
+    { claude: "old" },
+    [
+      { provider: "claude", result: error("Read 0 of 1 accounts.") },
+      { provider: null, result: error("1 account was not read.") },
+    ],
+    "claude",
+  );
+  assert.equal(notices.claude, "Read 0 of 1 accounts. 1 account was not read.");
 });

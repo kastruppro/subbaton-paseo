@@ -63,6 +63,8 @@ function summarizeRefresh(outcomes: { alias: string; result: ActionResult }[]): 
     message: `Read ${outcomes.length - bad.length} of ${outcomes.length} accounts. ${list}${more}.`.slice(0, 500),
   };
 }
+// Paseo's client drops a plugin request after 60 seconds: after this, "Refresh usage" starts no new read and answers.
+const REFRESH_READS_MS = 40_000;
 export interface CliExecutor {
   run(
     binary: string,
@@ -542,6 +544,8 @@ export class SubBatonService {
     }
   }
   private async refreshAll(): Promise<{ provider: Provider | null; result: ActionResult }[]> {
+    const started = this.now();
+    let notRead = 0;
     const current = await this.status();
     if (!current.ok || !current.data)
       return [{ provider: null, result: current.error! }];
@@ -553,9 +557,17 @@ export class SubBatonService {
       const accounts = provider.accounts.filter((a) => a.enabled).sort((x, y) => Number(y.active) - Number(x.active));
       if (accounts.length === 0) continue;
       const outcomes: { alias: string; result: ActionResult }[] = [];
-      for (const account of accounts) outcomes.push({ alias: account.alias, result: await this.refreshOne(provider.provider, account.id) });
-      results.push({ provider: provider.provider, result: summarizeRefresh(outcomes) });
+      for (const account of accounts) {
+        if (this.now() - started >= REFRESH_READS_MS) notRead++;
+        else outcomes.push({ alias: account.alias, result: await this.refreshOne(provider.provider, account.id) });
+      }
+      if (outcomes.length > 0) results.push({ provider: provider.provider, result: summarizeRefresh(outcomes) });
     }
+    if (notRead > 0)
+      results.push({
+        provider: null,
+        result: failure("timeRanOut", `${notRead === 1 ? "1 account was" : `${notRead} accounts were`} not read, because the network is slow. Try again in a few minutes.`),
+      });
     this.invalidate();
     return results;
   }

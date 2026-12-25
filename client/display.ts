@@ -352,7 +352,21 @@ export function providerNotices(
   requested: Provider,
 ) {
   const next = { ...previous };
-  for (const row of rows)
-    next[row.provider ?? requested] = actionNotice(row.result) ?? undefined;
+  for (const row of rows) next[row.provider ?? requested] = undefined;
+  // A row without a provider shares a line with `requested`: join them, neither may hide the other.
+  for (const row of rows) {
+    const key = row.provider ?? requested;
+    const text = actionNotice(row.result);
+    if (text) next[key] = next[key] ? `${next[key]} ${text}` : text;
+  }
   return next;
+}
+/** The request itself got no answer. "Refresh usage" names no provider, so its message goes on the first row. */
+export function connectionLost(previous: Partial<Record<Provider, string>>, requested: Provider | null) {
+  return {
+    ...previous,
+    [requested ?? "claude"]: requested
+      ? "Connection lost; inspect SubBaton state/recovery before retrying."
+      : "No answer from SubBaton. The numbers shown may be old.",
+  };
 }

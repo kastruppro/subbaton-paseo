@@ -37,6 +37,7 @@ import {
   themePalette,
   keyboardFocus,
   providerNotices,
+  connectionLost,
 } from "./display.js";
 import {
   footerCell,
@@ -996,11 +997,7 @@ function PopoverContent(
       const rows = Array.isArray(value) ? value : [{ provider: requested, result: value }];
       setNotices((previous) => providerNotices(previous, rows, requested ?? "claude"));
     } catch {
-      if (requested)
-        setNotices((previous) => ({
-          ...previous,
-          [requested]: "Connection lost; inspect SubBaton state/recovery before retrying.",
-        }));
+      setNotices((previous) => connectionLost(previous, requested));
     } finally {
       setBusy(false);
       await query.refetch();

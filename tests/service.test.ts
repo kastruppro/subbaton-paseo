@@ -309,3 +309,33 @@ test("P-L4: a second refresh while one runs answers one busy reply and reads not
   assert.equal(usageCalls(cli).length, 3);
   assert.doesNotMatch(second[0]!.result.message, /Read 0/);
 });
+
+// "Refresh usage" must answer before Paseo drops the request at 60 seconds.
+test("refresh-all starts no new read after 40 seconds and says how many accounts were not read", async () => {
+  for (const [seconds, reads, message] of [
+    [20, 2, "1 account was not read, because the network is slow. Try again in a few minutes."],
+    [40, 1, "2 accounts were not read, because the network is slow. Try again in a few minutes."],
+  ] as const) {
+    const { cli, service, advance } = scripted();
+    cli.on(["status"], okReply(multi));
+    cli.on((argv) => argv.includes("usage"), () => {
+      advance(seconds * 1000);
+      return okReply({ status: "ok" });
+    });
+    const results = await service.refresh();
+    assert.equal(usageCalls(cli).length, reads);
+    assert.deepEqual(results.at(-1), { provider: null, result: { outcome: "error", code: "timeRanOut", message } });
+    assert.equal(results[0]?.result.outcome, "success", "what was read is still reported");
+  }
+});
+test("refresh-all within 40 seconds reads every account and adds no line", async () => {
+  const { cli, service, advance } = scripted();
+  cli.on(["status"], okReply(multi));
+  cli.on((argv) => argv.includes("usage"), () => {
+    advance(19_999);
+    return okReply({ status: "ok" });
+  });
+  const results = await service.refresh();
+  assert.equal(usageCalls(cli).length, 3);
+  assert.ok(results.every((r) => r.provider !== null));
+});

@@ -149,7 +149,8 @@ export class SubBatonService {
   constructor(
     private cli: CliExecutor,
     private binary: () => Promise<string>,
-    private now: () => number = Date.now,
+    // Only ever used for differences, so monotonic: a wall clock that is set back would stretch a deadline.
+    private now: () => number = () => performance.now(),
   ) {}
   private settingsCache: { value: SettingsResult; at: number } | null = null;
   private settingsPending: Promise<SettingsResult> | null = null;

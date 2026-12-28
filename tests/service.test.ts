@@ -405,6 +405,28 @@ test("no read is started when the trust check used up the time", async () => {
   assert.deepEqual(usageTimeouts(cli), []);
   assert.deepEqual(results, [notReadLine(3)]);
 });
+test("a wall clock that is set back gives a started read no extra time", async (t) => {
+  let elapsed = 0, wall = 1_800_000_000_000;
+  t.mock.method(performance, "now", () => elapsed);
+  t.mock.method(Date, "now", () => wall);
+  const advance = (ms: number) => {
+    elapsed += ms;
+    wall += ms;
+  };
+  const cli = new ScriptedCLI();
+  // No clock of its own: the default is what is tested.
+  const service = new SubBatonService(cli, async () => "/fixture/subbaton");
+  cli.on(["status"], okReply(multi));
+  cli.on((argv) => argv.includes("usage"), (argv) => {
+    if (!argv.includes(idA)) return hang(cli, advance)();
+    advance(39_000);
+    wall -= 30_000;
+    return okReply({ status: "ok" });
+  });
+  const results = await service.refresh();
+  assert.deepEqual(usageTimeouts(cli), [55_000, 16_000]);
+  assert.deepEqual(results.at(-1), notReadLine(2));
+});
 test("when all is fast nothing changes, and one account's refresh keeps its 120 seconds", async () => {
   const { cli, service } = scripted();
   cli.on(["status"], okReply(multi));

@@ -993,7 +993,7 @@ export class SubBatonService {
       // metadata is trusted; without it the result is uncertain. Never "nothing was stopped".
       const stoppedNoSwitch = (): SwitchOutcome =>
         Array.isArray(result.resumeCommands) && typeof result.manualResumeRequired === "boolean"
-          ? { kind: "stoppedNoSwitch", code: "stoppedNoSwitch", message: "agy sessions were stopped to renew candidate accounts; no switch was needed.", manualResumeRequired: result.manualResumeRequired }
+          ? { kind: "stoppedNoSwitch", code: "stoppedNoSwitch", message: "agy sessions were stopped to renew candidate accounts; no switch was made.", manualResumeRequired: result.manualResumeRequired }
           : { kind: "uncertain", code: "uncertain", message: "Unexpected automatic switch result after stopping agy sessions." };
       switch (result.outcome) {
         case "switched":

@@ -927,17 +927,17 @@ export class HandoffCoordinator {
         return;
       }
       case "stoppedNoSwitch": {
-        // agy renewal before a switch stopped the sessions, then the final policy chose not to switch: nothing was
-        // switched, but the stopped sessions are resumed exactly as after a switch (agent.reload() reopens them).
+        // agy renewal before a switch stopped the sessions, then no switch was made: none was needed, or one could not
+        // be made. The stopped sessions are resumed exactly as after a switch (agent.reload() reopens them).
         this.noSwitch.set(h.id, out.manualResumeRequired === true);
-        this.say(`agy stoppedNoSwitch ${h.target === null ? "(renewal only) " : ""}no switch was needed, ${affected.length} idle ${affected.length === 1 ? "agent" : "agents"} stopped, manualResumeRequired=${out.manualResumeRequired === true}, renewal runs held ${AGY_RENEW_HOLD_SECONDS / 60} minutes`);
+        this.say(`agy stoppedNoSwitch ${h.target === null ? "(renewal only) " : ""}no switch was made, ${affected.length} idle ${affected.length === 1 ? "agent" : "agents"} stopped, manualResumeRequired=${out.manualResumeRequired === true}, renewal runs held ${AGY_RENEW_HOLD_SECONDS / 60} minutes`);
         this.agyRenewHoldUntil = this.now() + AGY_RENEW_HOLD_SECONDS;
         this.update(h, {
           phase: affected.length > 0 ? "reopening" : "done",
           deadline: this.now() + reopenSeconds,
           daemonOutcome,
           code: "stoppedNoSwitch",
-          message: (affected.length > 0 ? "agy sessions were stopped to renew candidate accounts; no switch was needed. Reopening agents with their saved conversations." : "agy sessions were stopped to renew candidate accounts; no switch was needed. No Paseo agents needed reopening.") + (out.manualResumeRequired ? MANUAL_RESUME_NOTE : ""),
+          message: (affected.length > 0 ? "agy sessions were stopped to renew candidate accounts; no switch was made. Reopening agents with their saved conversations." : "agy sessions were stopped to renew candidate accounts; no switch was made. No Paseo agents needed reopening.") + (out.manualResumeRequired ? MANUAL_RESUME_NOTE : ""),
         });
         return;
       }
@@ -1069,7 +1069,7 @@ export class HandoffCoordinator {
     const done = h.stopNotHeld
       ? `Reopened ${agentCount(h.reopened.length)}.`
       : this.noSwitch.has(h.id)
-      ? `Done. Reopened ${agentCount(h.reopened.length)}; no switch was needed.${this.noSwitch.get(h.id) ? MANUAL_RESUME_NOTE : ""}`
+      ? `Done. Reopened ${agentCount(h.reopened.length)}; no switch was made.${this.noSwitch.get(h.id) ? MANUAL_RESUME_NOTE : ""}`
       : `Done. Reopened ${agentCount(h.reopened.length)} with the new login.`;
     this.update(h, {
       phase: failed ? "failed" : "done",

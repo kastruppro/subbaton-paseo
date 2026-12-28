@@ -150,7 +150,7 @@ test("agy auto plan and run-once: fixed argv and every outcome mapped", async ()
   assert.equal((await run(ok({ outcome: "failed", failure: "conflict", stoppedProcesses: [{ pid: 11 }] }))).kind, "stoppedFailed");
   assert.equal((await run(ok({ outcome: "revalidated", reason: "targetUnreadable" }))).kind, "notRun");
   assert.equal((await run(refused("uncertain", 2))).kind, "uncertain");
-  // 0.9.6: sessions stopped to renew candidates, then the final policy chose not to switch (real core shape).
+  // 0.9.6: sessions stopped to renew candidates, then no switch was made (real core shape).
   const stoppedNoSwitch = {
     outcome: "stoppedNoSwitch",
     provider: "agy",

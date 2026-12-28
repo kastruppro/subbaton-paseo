@@ -11,6 +11,7 @@ import {
   type SwitchOutcome,
 } from "../server/handoff.js";
 import { LimitedAgentRecovery } from "../server/limited-agents.js";
+import { scripted, ok as okReply } from "./settings-fixtures.js";
 import type { HandoffSettings, HandoffState } from "../shared/handoff.js";
 
 const target = "22222222-2222-4222-8222-222222222222";
@@ -164,6 +165,22 @@ test("agy automatic: stoppedNoSwitch reopens the stopped agents like a switch, w
   assert.equal(h.code, "completed");
   assert.match(h.message, /no switch/i);
   assert.deepEqual(h.affected, ["a1"]);
+});
+
+test("agy automatic: a stop whose replan failed says that no switch was made, and reopens the agents", async () => {
+  // The CLI's answer when another command held the lock after the stop: a switch can still be needed.
+  const cliAnswer = scripted();
+  cliAnswer.cli.on(["agy", "auto", "run-once"], okReply({ outcome: "stoppedNoSwitch", reason: "replanFailed", stoppedProcesses: [{ pid: 11 }], resumeCommands: [], manualResumeRequired: false }));
+  const { cli, agents, coordinator, advance } = setup();
+  agents.agents = [agent("a1", "antigravity")];
+  cli.processes = [proc(11)];
+  cli.plan = { ok: true, blockedOnlyByProcesses: true, target };
+  cli.autoOutcome = await cliAnswer.service.agyAutoRunOnce([11]);
+  assert.equal(cli.autoOutcome.message, "agy sessions were stopped to renew candidate accounts; no switch was made.");
+  advance(61);
+  await coordinator.tick(agents);
+  assert.deepEqual(agents.reloads, ["a1"]);
+  assert.equal(coordinator.status().handoffs.agy!.message, "Done. Reopened 1 agent; no switch was made.");
 });
 
 test("N-M2: an automatic agy handoff starts for renewal alone (no known target) and reopens the stopped agents", async () => {
@@ -1370,7 +1387,7 @@ test("log: the agy renewal-only path, stoppedNoSwitch and the hold are logged", 
   advance(61);
   await coordinator.tick(agents);
   assert.ok(hasLine(logs, /agy renewal-only run planned/));
-  assert.ok(hasLine(logs, /agy stoppedNoSwitch \(renewal only\) no switch was needed, 1 idle agent stopped, manualResumeRequired=true, renewal runs held 30 minutes/), logs.join("\n"));
+  assert.ok(hasLine(logs, /agy stoppedNoSwitch \(renewal only\) no switch was made, 1 idle agent stopped, manualResumeRequired=true, renewal runs held 30 minutes/), logs.join("\n"));
   assert.ok(hasLine(logs, /reload started agent=g1aaaaaa/));
   assert.ok(hasLine(logs, /reopen finished provider=agy/));
   advance(61);

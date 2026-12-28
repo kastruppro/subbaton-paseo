@@ -63,8 +63,10 @@ function summarizeRefresh(outcomes: { alias: string; result: ActionResult }[]): 
     message: `Read ${outcomes.length - bad.length} of ${outcomes.length} accounts. ${list}${more}.`.slice(0, 500),
   };
 }
-// Paseo's client drops a plugin request after 60 seconds: after this, "Refresh usage" starts no new read and answers.
+// Paseo's client drops a plugin request after 60 seconds. "Refresh usage" starts no new read after 40, and stops
+// a read that is still running at 55, so that the answer gets through with what was read.
 const REFRESH_READS_MS = 40_000;
+const REFRESH_ANSWER_MS = 55_000;
 export interface CliExecutor {
   run(
     binary: string,
@@ -91,6 +93,8 @@ const failure = (code: string, message: string): ActionResult => ({
   code,
   message,
 });
+const notReadInTime = (count: number) =>
+  failure("timeRanOut", `${count === 1 ? "1 account was" : `${count} accounts were`} not read, because the network is slow. Try again in a few minutes.`);
 const messages: Record<string, string> = {
   busy: "SubBaton is busy; retry later.",
   invalidInput: "The SubBaton CLI did not accept the command arguments (it may be too old).",
@@ -113,6 +117,8 @@ interface CallOptions {
   kind?: CallKind;
   input?: string;
   unavailable?: [string, string];
+  /** A read that must be over at this time: it gets only what is left, also after the trust check. */
+  deadline?: number | undefined;
 }
 /**
  * `agy auto run-once --stop-agy` may renew stale candidates before it switches. The core admits at most 360 s of
@@ -193,12 +199,19 @@ export class SubBatonService {
     }
     const argv = typeof command === "function" ? command(binary) : command;
     try {
+      const left = options.deadline === undefined ? timeout : Math.min(timeout, options.deadline - this.now());
+      // The runner reads a timeout of 0 as none.
+      if (left <= 0) return { error: notReadInTime(1) } as const;
+      const begun = this.now();
       const result = await this.cli.run(
         binary,
         [...argv, "--json"],
-        timeout,
+        left,
         ...(options.input === undefined ? [] : [options.input]),
       );
+      // Stopped because the time was up, not for another reason. The runner's timer can fire just before this clock.
+      if (options.deadline !== undefined && result.code === -2 && this.now() - begun >= left - 100)
+        return { error: notReadInTime(1) } as const;
       if (result.notStarted)
         return {
           error: failure(
@@ -327,14 +340,14 @@ export class SubBatonService {
       if (this.pending === promise) this.pending = null;
     }
   }
-  private async mutation(argv: string[]): Promise<ActionResult> {
+  private async mutation(argv: string[], deadline?: number): Promise<ActionResult> {
     if (this.mutating)
       return failure("busy", "Another SubBaton action is still running.");
     this.mutating = true;
     this.invalidate();
     try {
       // A usage read changes no login: a timeout is a read-only uncertainty, not a credential recovery.
-      const response = await this.call(argv, 120000, true, argv.includes("usage") ? { kind: "read" } : {});
+      const response = await this.call(argv, 120000, true, argv.includes("usage") ? { kind: "read", deadline } : {});
       if (response.error) return response.error;
       if (argv.includes("usage")) {
         const status = (response.result as { status?: unknown } | null)?.status;
@@ -488,8 +501,8 @@ export class SubBatonService {
     const status = await this.status();
     return status.data?.providers.find((p) => p.provider === provider)?.accounts.find((a) => a.id === id) ?? null;
   }
-  private refreshOne(provider: Provider, account: string): Promise<ActionResult> {
-    return this.mutation([...(provider === "claude" ? [] : [provider]), "usage", account, "--refresh"]);
+  private refreshOne(provider: Provider, account: string, deadline?: number): Promise<ActionResult> {
+    return this.mutation([...(provider === "claude" ? [] : [provider]), "usage", account, "--refresh"], deadline);
   }
   /**
    * Codex limit recheck: `codex auto run-once --limit-observed <account>`. The CLI records that the official client refused
@@ -560,16 +573,15 @@ export class SubBatonService {
       if (accounts.length === 0) continue;
       const outcomes: { alias: string; result: ActionResult }[] = [];
       for (const account of accounts) {
-        if (this.now() - started >= REFRESH_READS_MS) notRead++;
-        else outcomes.push({ alias: account.alias, result: await this.refreshOne(provider.provider, account.id) });
+        const result = this.now() - started < REFRESH_READS_MS
+          ? await this.refreshOne(provider.provider, account.id, started + REFRESH_ANSWER_MS)
+          : null;
+        if (!result || result.code === "timeRanOut") notRead++;
+        else outcomes.push({ alias: account.alias, result });
       }
       if (outcomes.length > 0) results.push({ provider: provider.provider, result: summarizeRefresh(outcomes) });
     }
-    if (notRead > 0)
-      results.push({
-        provider: null,
-        result: failure("timeRanOut", `${notRead === 1 ? "1 account was" : `${notRead} accounts were`} not read, because the network is slow. Try again in a few minutes.`),
-      });
+    if (notRead > 0) results.push({ provider: null, result: notReadInTime(notRead) });
     this.invalidate();
     return results;
   }

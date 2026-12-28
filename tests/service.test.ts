@@ -219,7 +219,7 @@ test("best preview works for agy when the status knows the account", async () =>
 });
 
 // 0.9.6: refresh reads every enabled account, the active one first, one CLI call each.
-import { scripted, ok as okReply } from "./settings-fixtures.js";
+import { scripted, ScriptedCLI, ok as okReply } from "./settings-fixtures.js";
 const acc = (id: string, alias: string, patch: Record<string, unknown> = {}) => ({ ...status.providers[0]!.accounts[0]!, id, alias, active: false, enabled: true, ...patch });
 const idA = "11111111-1111-4111-8111-111111111111", idB = "22222222-2222-4222-8222-222222222222", idC = "33333333-3333-4333-8333-333333333333", idD = "44444444-4444-4444-8444-444444444444";
 const multi = {
@@ -339,6 +339,81 @@ test("refresh-all within 40 seconds reads every account and adds no line", async
   const results = await service.refresh();
   assert.equal(usageCalls(cli).length, 3);
   assert.ok(results.every((r) => r.provider !== null));
+});
+
+// A started read gets only the time that is left of 55 seconds, so the answer beats Paseo's 60.
+const usageTimeouts = (cli: { calls: { argv: string[]; timeout: number }[] }) => cli.calls.filter((c) => c.argv.includes("usage")).map((c) => c.timeout);
+/** A usage read that never answers: the runner stops it after the timeout it was given. */
+const hang = (cli: { calls: { timeout: number }[] }, advance: (ms: number) => void) => () => {
+  advance(cli.calls.at(-1)!.timeout);
+  return { code: -2, stdout: "" };
+};
+const notReadLine = (count: number) => ({
+  provider: null,
+  result: { outcome: "error", code: "timeRanOut", message: `${count === 1 ? "1 account was" : `${count} accounts were`} not read, because the network is slow. Try again in a few minutes.` },
+});
+test("a read that starts at 39 seconds and hangs is stopped at 55 and counted as not read", async () => {
+  const { cli, service, advance } = scripted();
+  cli.on(["status"], okReply(multi));
+  cli.on((argv) => argv.includes("usage"), (argv) => {
+    if (!argv.includes(idA)) return hang(cli, advance)();
+    advance(39_000);
+    return okReply({ status: "ok" });
+  });
+  const results = await service.refresh();
+  assert.deepEqual(usageTimeouts(cli), [55_000, 16_000], "no third read is started");
+  assert.deepEqual(results.map((r) => [r.provider, r.result.outcome]), [["claude", "success"], [null, "error"]]);
+  assert.deepEqual(results.at(-1), notReadLine(2));
+});
+test("one slow first read leaves a message about every account, not an uncertain result", async () => {
+  const { cli, service, advance } = scripted();
+  cli.on(["status"], okReply(multi));
+  cli.on((argv) => argv.includes("usage"), hang(cli, advance));
+  const results = await service.refresh();
+  assert.deepEqual(usageTimeouts(cli), [55_000]);
+  assert.deepEqual(results, [notReadLine(3)]);
+  assert.deepEqual(refreshRpc.output.parse(results), results);
+});
+test("a slow status read and a slow trust check come out of the time for the reads", async () => {
+  const cli = new ScriptedCLI();
+  let now = 0;
+  const advance = (ms: number) => void (now += ms);
+  const service = new SubBatonService(cli, async () => {
+    advance(5_000);
+    return "/fixture/subbaton";
+  }, () => now);
+  cli.on(["status"], () => {
+    advance(8_000);
+    return okReply(multi);
+  });
+  cli.on((argv) => argv.includes("usage"), hang(cli, advance));
+  const results = await service.refresh();
+  assert.deepEqual(usageTimeouts(cli), [37_000], "55 s minus 13 s for the status and 5 s for this read's trust check");
+  assert.equal(now, 55_000);
+  assert.deepEqual(results, [notReadLine(3)]);
+});
+test("no read is started when the trust check used up the time", async () => {
+  const cli = new ScriptedCLI();
+  let now = 0, checks = 0;
+  const service = new SubBatonService(cli, async () => {
+    if (++checks > 1) now += 56_000;
+    return "/fixture/subbaton";
+  }, () => now);
+  cli.on(["status"], okReply(multi));
+  const results = await service.refresh();
+  // A timeout of zero would mean no timeout at all to the runner.
+  assert.deepEqual(usageTimeouts(cli), []);
+  assert.deepEqual(results, [notReadLine(3)]);
+});
+test("when all is fast nothing changes, and one account's refresh keeps its 120 seconds", async () => {
+  const { cli, service } = scripted();
+  cli.on(["status"], okReply(multi));
+  cli.on((argv) => argv.includes("usage"), okReply({ status: "ok" }));
+  const results = await service.refresh();
+  assert.deepEqual(results.map((r) => [r.provider, r.result.outcome]), [["claude", "success"], ["codex", "success"]]);
+  assert.deepEqual(usageTimeouts(cli), [55_000, 55_000, 55_000]);
+  await service.refreshAccount({ provider: "codex", account: idB });
+  assert.equal(usageTimeouts(cli).at(-1), 120_000);
 });
 // The client throws away an answer that does not pass the RPC contract, so every answer must pass it.
 test("refresh-all with three providers and an account left unread passes the RPC contract", async () => {

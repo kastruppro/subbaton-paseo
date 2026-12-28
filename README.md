@@ -58,3 +58,8 @@ Tests use a fake CLI. Paseo compiles the TypeScript entries itself; `npm run bui
 - "Refresh usage" answers within about a minute. It says how many accounts it did not have time to read.
 - A waiting switch keeps waiting when the SubBaton CLI is busy or the status cannot be read.
 - Works with the SubBaton CLI 0.9.10 and 0.10.0.
+
+## 0.10.1 — 2026-12-28
+
+- The time limits of "Refresh usage" no longer depend on the Mac's clock, so a clock change does not end a refresh early or late.
+- Works with the SubBaton CLI 0.9.10 to 0.10.1.

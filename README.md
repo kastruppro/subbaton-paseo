@@ -50,3 +50,11 @@ npm run build
 ```
 
 Tests use a fake CLI. Paseo compiles the TypeScript entries itself; `npm run build` only checks that the browser-safe client and the Node server bundles build.
+
+## 0.10.0 — 2026-12-28
+
+- If agy does not stop and no login was written, the agy agents now reopen by themselves. After another failed or unclear switch they stay closed until you press "Reopen agents".
+- A failed reload after a switch is tried again every 5 minutes, for up to an hour.
+- "Refresh usage" answers within about a minute. It says how many accounts it did not have time to read.
+- A waiting switch keeps waiting when the SubBaton CLI is busy or the status cannot be read.
+- Works with the SubBaton CLI 0.9.10 and 0.10.0.
